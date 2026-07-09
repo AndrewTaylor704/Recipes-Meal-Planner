@@ -1,19 +1,19 @@
-import scrapy
-import pandas as pd
-import numpy as np
-import re
+import json
 
-def test_string_contains(contents, testlist):
-    if contents in testlist:
-        testvar = True
-    else:
-        testvar = False
-    return testvar
+import scrapy
+
+from . import _immediate_media as im
+
 
 class RecipesSpider(scrapy.Spider):
     depth_param = 250
     name = "recipes"
     allowed_domains = ["bbcgoodfood.com"]
+    custom_settings = {
+        "FEEDS": {"recipes.csv": {"format": "csv", "overwrite": True}},
+        "CONCURRENT_REQUESTS": 8,
+        "DOWNLOAD_DELAY": 0.5,
+    }
     start_urls = []
     for i in range(depth_param):
         start_urls.append("https://www.bbcgoodfood.com/search/?tab=recipe&mealType=dinner&sort=rating&page="+str(i+1))
@@ -23,60 +23,49 @@ class RecipesSpider(scrapy.Spider):
         for href in response.css(".link.d-block::attr(href)").getall():
             if linkstr in href:
                 recipe_page_link = response.urljoin(href)
-                yield scrapy.Request(recipe_page_link, callback = self.parse_recipe)
+                yield scrapy.Request(recipe_page_link, callback=self.parse_recipe)
 
     def parse_recipe(self, response):
-        recipe_title = response.css('.heading-1::text').get().replace(',', '')
-        recipe_url = response.request.url
-        difficulty = response.css('.icon-with-text__children::text').getall()[0]
-        try:
-            serves = response.css('.icon-with-text__children::text').getall()[1]
-        except:
-            serves = "Serves 4"
-        try:
-            prep_time = response.css('.body-copy-small.list-item *::text').getall()[7]
-            cook_time = response.css('.body-copy-small.list-item *::text').getall()[9]
-            total_time = ""
-        except:
-            prep_time = ""
-            cook_time = ""
-            total_time = response.css('.body-copy-small.list-item *::text').getall()[7]
-        categories = response.css('.terms-icons-list.d-flex.post-header__term-icons-list.mt-sm.hidden-print.list.list--horizontal *::text').getall()
-        calories = response.css('.key-value-blocks__value::text').get()
+        recipe_title = response.css('.heading-1::text').get()
+        if recipe_title:
+            recipe_title = recipe_title.replace(',', '')
+        recipe_url = response.url
 
-        vegetarian = test_string_contains('Vegetarian', categories)
-        healthy = test_string_contains('Healthy', categories)
-        high_protein = test_string_contains('High-Protein', categories)
-        low_calorie = test_string_contains('Low Calorie', categories)
-        low_fat = test_string_contains('Low Fat', categories)
-        freezable = test_string_contains('Freezable', categories)
-        low_sugar = test_string_contains('Low Sugar', categories)
-        gluten_free = test_string_contains('Gluten-free', categories)
-        easily_doubled = test_string_contains('Easily doubled', categories)
-        easily_halved = test_string_contains('Easily halved', categories)
-        vegan = test_string_contains('Vegan', categories)
-        high_fibre = test_string_contains('High-fibre', categories)
-        dairy_free = test_string_contains('Dairy-free', categories)
-        egg_free = test_string_contains('Egg-free', categories)
-        keto = test_string_contains('Keto', categories)
-        low_carb = test_string_contains('Low Carb', categories)
+        recipe_data = im.extract_recipe_json(response)
+        if recipe_data is None:
+            self.logger.warning("No embedded recipe data found for %s, skipping", recipe_url)
+            return
 
-        rating_string = response.css('.sr-only *::text').getall()
-        search_phrase = "A star rating of"
-        rating = [s for s in rating_string if search_phrase in s][0]
+        nutrition = im.parse_nutrition(recipe_data.get('nutrition_info', []))
+        courses = recipe_data.get('courses', []) or []
+        keywords = recipe_data.get('keywords', []) or []
 
-        ingredient_list = []
-        ingredient = response.css('.pb-xxs.pt-xxs.list-item.list-item--separator').getall()
-        for idx in range(len(ingredient)):
-            ingredient_string = re.sub('<[^<]+?>', '', ingredient[idx]).replace(',', '')
-            ingredient_list.append(ingredient_string)
+        rating_text = response.css('[data-testid="rating"] .sr-only::text').get()
+        rating = rating_text if rating_text else ''
 
-        method = " ".join(response.css('.pb-xs.pt-xs.list-item *::text').getall()).replace(',', '')
+        ingredients = im.extract_ingredients(response)
+        method = im.extract_method(response)
 
-        scraped_recipe = {'title': recipe_title, 'difficulty': difficulty, 'calories' : calories, 'serves': serves, 'rating': rating, 'vegetarian': vegetarian, 'healthy': healthy, 
-                            'high_protein': high_protein, 'low_calorie': low_calorie, 'low_fat': low_fat, 'freezable': freezable, 'low_sugar': low_sugar, 'gluten_free': gluten_free, 
-                            'easily_doubled': easily_doubled, 'easily_halved': easily_halved, 'vegan': vegan, 'high_fibre': high_fibre, 'dairy_free': dairy_free, 'egg_free': egg_free, 
-                            'keto': keto, 'low_carb': low_carb, 'prep_time': prep_time, 'cook_time': cook_time, 'total_time': total_time, 'method': method, 'recipe_url': recipe_url, 
-                            'ingredient': ingredient_list}
+        scraped_recipe = {
+            'title': recipe_title,
+            'difficulty': recipe_data.get('skill_level'),
+            'calories': nutrition.get('kcal'),
+            'protein_g': nutrition.get('protein'),
+            'fat_g': nutrition.get('fat'),
+            'carbs_g': nutrition.get('carbs'),
+            'salt_g': nutrition.get('salt'),
+            'saturates_g': nutrition.get('saturates'),
+            'serves': recipe_data.get('serves'),
+            'rating': rating,
+            'courses': '|'.join(courses),
+            'keywords': '|'.join(keywords),
+            **im.diet_flags(recipe_data),
+            'prep_time': im.seconds_to_minutes(recipe_data.get('prep_time')),
+            'cook_time': im.seconds_to_minutes(recipe_data.get('cooking_time')),
+            'total_time': '',
+            'method': method,
+            'recipe_url': recipe_url,
+            'ingredients_json': json.dumps(ingredients),
+        }
 
         yield scraped_recipe

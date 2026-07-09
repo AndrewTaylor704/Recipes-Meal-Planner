@@ -1,0 +1,12 @@
+Scrapy==2.17.0
+scrapy-selenium==0.0.7
+selenium==4.45.0
+itemadapter==0.13.1
+pandas==3.0.3
+numpy==2.5.1
+requests==2.34.2
+SQLAlchemy==2.0.51
+RapidFuzz==3.14.5
+fpdf2==2.8.7
+streamlit==1.59.0
+pytest==9.1.1

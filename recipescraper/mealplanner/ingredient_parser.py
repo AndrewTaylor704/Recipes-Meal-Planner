@@ -1,0 +1,114 @@
+"""Heuristic parser that turns a raw BBC Good Food ingredient line, e.g.
+
+    "2 tbsp rapeseed oil"
+    "1 onion finely chopped"
+    "140g stilton or other blue cheese crumbled"
+
+into a structured (quantity, unit, name) tuple. This is deliberately a best-effort
+heuristic, not a full NLP parser - it's good enough to drive fuzzy matching against
+supermarket product names, not to reconstruct exact recipe quantities.
+"""
+
+import re
+from dataclasses import dataclass
+
+UNITS = {
+    "g", "kg", "mg", "ml", "l", "cl",
+    "tbsp", "tsp", "tablespoon", "tablespoons", "teaspoon", "teaspoons",
+    "cup", "cups", "oz", "lb", "lbs", "pint", "pints",
+    "clove", "cloves", "slice", "slices", "pinch", "pinches", "handful", "handfuls",
+    "sprig", "sprigs", "tin", "tins", "can", "cans", "pack", "packs", "packet", "packets",
+    "stick", "sticks", "knob", "knobs", "head", "heads", "bunch", "bunches",
+    "bag", "bags", "block", "blocks", "sheet", "sheets", "jar", "jars",
+}
+
+SIZE_WORDS = {"large", "medium", "small", "big"}
+
+TRAILING_PREP_WORDS = [
+    "finely chopped", "roughly chopped", "thinly sliced", "coarsely chopped",
+    "chopped", "sliced", "diced", "crushed", "crumbled", "beaten", "grated",
+    "peeled", "melted", "softened", "drained", "rinsed", "trimmed", "halved",
+    "quartered", "zested", "juiced", "cored", "deseeded", "seeded", "shredded",
+    "toasted", "cooked", "uncooked", "raw", "fresh", "frozen", "dried",
+    "to serve", "to taste", "optional", "for greasing", "for frying",
+]
+
+_QUANTITY_RE = re.compile(
+    r"^\s*(?P<qty>\d+(?:\.\d+)?(?:\s*[-–/]\s*\d+(?:\.\d+)?)?|½|¼|¾|⅓|⅔)\s*"
+)
+
+_UNICODE_FRACTIONS = {"½": 0.5, "¼": 0.25, "¾": 0.75, "⅓": 1 / 3, "⅔": 2 / 3}
+
+
+@dataclass
+class ParsedIngredient:
+    raw: str
+    quantity: float | None
+    unit: str | None
+    name: str
+
+
+def _parse_quantity(qty_str: str) -> float | None:
+    qty_str = qty_str.strip()
+    if qty_str in _UNICODE_FRACTIONS:
+        return _UNICODE_FRACTIONS[qty_str]
+    if "/" in qty_str:
+        num, _, den = qty_str.partition("/")
+        try:
+            return float(num) / float(den)
+        except (ValueError, ZeroDivisionError):
+            return None
+    if "-" in qty_str or "–" in qty_str:
+        parts = re.split(r"[-–]", qty_str)
+        try:
+            values = [float(p.strip()) for p in parts if p.strip()]
+            return sum(values) / len(values) if values else None
+        except ValueError:
+            return None
+    try:
+        return float(qty_str)
+    except ValueError:
+        return None
+
+
+def _strip_parenthetical(text: str) -> str:
+    return re.sub(r"\([^)]*\)", "", text).strip()
+
+
+def _strip_trailing_prep_words(text: str) -> str:
+    changed = True
+    while changed:
+        changed = False
+        stripped = text.strip()
+        for phrase in TRAILING_PREP_WORDS:
+            pattern = re.compile(rf"\b{re.escape(phrase)}\b\s*$", re.IGNORECASE)
+            new_text = pattern.sub("", stripped).strip()
+            if new_text != stripped:
+                text = new_text
+                changed = True
+                break
+    return text.strip()
+
+
+def parse_ingredient(raw: str) -> ParsedIngredient:
+    text = _strip_parenthetical(raw.strip())
+
+    quantity = None
+    match = _QUANTITY_RE.match(text)
+    if match:
+        quantity = _parse_quantity(match.group("qty"))
+        text = text[match.end():].strip()
+
+    unit = None
+    tokens = text.split(" ", 1)
+    if tokens and tokens[0].lower() in SIZE_WORDS:
+        text = tokens[1] if len(tokens) > 1 else ""
+        tokens = text.split(" ", 1)
+    if tokens and tokens[0].lower().rstrip(".") in UNITS:
+        unit = tokens[0].lower().rstrip(".")
+        text = tokens[1] if len(tokens) > 1 else ""
+
+    name = _strip_trailing_prep_words(text)
+    name = re.sub(r"\s+", " ", name).strip().lower()
+
+    return ParsedIngredient(raw=raw, quantity=quantity, unit=unit, name=name or text.strip().lower())
