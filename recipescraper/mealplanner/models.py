@@ -1,11 +1,28 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, event
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 class Base(DeclarativeBase):
     pass
+
+
+@event.listens_for(Engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
+    # SQLite parses and stores FOREIGN KEY declarations but does not enforce them
+    # unless this pragma is set on every connection - without it, ON DELETE CASCADE
+    # below is silently a no-op, and a raw bulk `Query.delete()` (which bypasses
+    # SQLAlchemy's own ORM-level cascade/delete-orphan handling entirely) can leave
+    # child rows (e.g. IngredientProductMatch, PriceObservation) pointing at a Product
+    # that no longer exists. Found in the wild: a bulk delete of stale Aldi products
+    # left ~19,000 orphaned ingredient_product_match rows and ~9,000 orphaned
+    # price_observation rows behind. Harmless no-op on non-sqlite DBAPI connections.
+    if type(dbapi_connection).__module__.startswith("sqlite3"):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
 
 def utcnow() -> datetime:
@@ -35,7 +52,7 @@ class Product(Base):
     __table_args__ = (UniqueConstraint("supermarket_id", "external_id", name="uq_product_supermarket_external_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    supermarket_id: Mapped[int] = mapped_column(ForeignKey("supermarket.id"))
+    supermarket_id: Mapped[int] = mapped_column(ForeignKey("supermarket.id", ondelete="CASCADE"))
     external_id: Mapped[str] = mapped_column(String(64))
     name: Mapped[str] = mapped_column(String(255))
     url: Mapped[str] = mapped_column(String(500))
@@ -56,7 +73,11 @@ class Product(Base):
     def latest_price(self) -> float | None:
         if not self.price_observations:
             return None
-        return max(self.price_observations, key=lambda p: p.observed_at).price
+        # Tie-broken by id (autoincrement, so always true insertion order), not just
+        # observed_at - two observations recorded within the same clock tick (e.g. a
+        # fast reload inserting several price changes back-to-back) would otherwise tie
+        # on timestamp alone and max() could arbitrarily return the older one.
+        return max(self.price_observations, key=lambda p: (p.observed_at, p.id)).price
 
     @property
     def historical_average_price(self) -> float | None:
@@ -65,7 +86,7 @@ class Product(Base):
         meaningful once a few monthly refreshes have accumulated more than one observation."""
         if len(self.price_observations) < 2:
             return None
-        ordered = sorted(self.price_observations, key=lambda p: p.observed_at)
+        ordered = sorted(self.price_observations, key=lambda p: (p.observed_at, p.id))
         earlier = ordered[:-1]
         return sum(p.price for p in earlier) / len(earlier)
 
@@ -82,7 +103,7 @@ class PriceObservation(Base):
     __tablename__ = "price_observation"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    product_id: Mapped[int] = mapped_column(ForeignKey("product.id"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("product.id", ondelete="CASCADE"), index=True)
     price: Mapped[float] = mapped_column(Float)
     observed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -111,6 +132,12 @@ class Recipe(Base):
     # True if prep_time_mins/cook_time_mins (or part of them) came from scanning the
     # method text rather than the source's own structured data - see time_inference.py.
     times_inferred: Mapped[bool] = mapped_column(Boolean, default=False)
+    # True if any of calories/protein_g/fat_g/carbs_g/salt_g/saturates_g were filled in
+    # from similar recipes' known values rather than the source's own data - some sites
+    # (archanaskitchen, koreanbapsang, vickypham, ...) never publish nutrition facts at
+    # all, which would otherwise make every one of their recipes invisible to the
+    # planner (calories is a hard filter requirement). See calorie_estimator.py.
+    nutrition_estimated: Mapped[bool] = mapped_column(Boolean, default=False)
     method: Mapped[str | None] = mapped_column(Text, nullable=True)
     courses: Mapped[str | None] = mapped_column(String(255), nullable=True)  # pipe-separated
     keywords: Mapped[str | None] = mapped_column(Text, nullable=True)  # pipe-separated
@@ -178,7 +205,7 @@ class MealHistory(Base):
     __tablename__ = "meal_history"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    recipe_id: Mapped[int] = mapped_column(ForeignKey("recipe.id"))
+    recipe_id: Mapped[int] = mapped_column(ForeignKey("recipe.id", ondelete="CASCADE"), index=True)
     meal_type: Mapped[str] = mapped_column(String(10))  # "dinner" or "lunch"
     family_size: Mapped[int] = mapped_column(Integer)
     planned_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -209,8 +236,12 @@ class RecipeIngredient(Base):
     __tablename__ = "recipe_ingredient"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    recipe_id: Mapped[int] = mapped_column(ForeignKey("recipe.id"))
-    ingredient_id: Mapped[int] = mapped_column(ForeignKey("ingredient.id"))
+    # index=True on both - SQLite doesn't index foreign keys automatically, and without
+    # this, filtering recipe_ingredient by either column (e.g. clearing/rebuilding one
+    # recipe's ingredient lines, or looking up an ingredient's uses) is a full table scan
+    # - confirmed via EXPLAIN QUERY PLAN and measured taking the bulk of an ETL reload.
+    recipe_id: Mapped[int] = mapped_column(ForeignKey("recipe.id", ondelete="CASCADE"), index=True)
+    ingredient_id: Mapped[int] = mapped_column(ForeignKey("ingredient.id", ondelete="CASCADE"), index=True)
     raw_text: Mapped[str] = mapped_column(String(500))
     quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
     unit: Mapped[str | None] = mapped_column(String(50), nullable=True)
@@ -226,9 +257,43 @@ class IngredientProductMatch(Base):
     __table_args__ = (UniqueConstraint("ingredient_id", "product_id", name="uq_ingredient_product"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    ingredient_id: Mapped[int] = mapped_column(ForeignKey("ingredient.id"))
-    product_id: Mapped[int] = mapped_column(ForeignKey("product.id"))
+    # ingredient_id already gets an index "for free" as the leading column of the
+    # (ingredient_id, product_id) unique constraint above - only product_id needs one
+    # explicitly, for the planner's per-supermarket matchable-ingredient lookups.
+    ingredient_id: Mapped[int] = mapped_column(ForeignKey("ingredient.id", ondelete="CASCADE"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("product.id", ondelete="CASCADE"), index=True)
     confidence: Mapped[float] = mapped_column(Float)
 
     ingredient: Mapped["Ingredient"] = relationship(back_populates="product_matches")
     product: Mapped["Product"] = relationship(back_populates="ingredient_matches")
+
+
+class IngredientProductCorrection(Base):
+    """A user's manual correction to a specific (ingredient, product) pairing that
+    build_ingredient_product_matches got wrong - flagged from the shopping list in the
+    Streamlit app. Two things happen when one is recorded (see mealplanner.corrections):
+    the bad (ingredient_id, product_id) match is deleted immediately, and if the user
+    gave a suggested_ingredient, a new (suggested_ingredient_id, product_id) match is
+    created immediately, both confidence=100 (human-verified, not a fuzzy-matching
+    guess). Consulted by every future build_ingredient_product_matches run too, via
+    rejected_pairs/suggested_pairs, so a correction survives a full match rebuild
+    instead of just being a one-off fix that a subsequent re-scrape would undo."""
+
+    __tablename__ = "ingredient_product_correction"
+    __table_args__ = (UniqueConstraint("ingredient_id", "product_id", name="uq_correction_ingredient_product"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # The (ingredient, product) pairing being flagged as wrong.
+    ingredient_id: Mapped[int] = mapped_column(ForeignKey("ingredient.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("product.id", ondelete="CASCADE"), index=True)
+    # What the product should actually match to instead, if the user gave one - None
+    # means "just wrong, no suggested replacement" (still useful: keeps the bad match
+    # from ever being re-added by a future rebuild).
+    suggested_ingredient_id: Mapped[int | None] = mapped_column(
+        ForeignKey("ingredient.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    ingredient: Mapped["Ingredient"] = relationship(foreign_keys=[ingredient_id])
+    product: Mapped["Product"] = relationship()
+    suggested_ingredient: Mapped["Ingredient | None"] = relationship(foreign_keys=[suggested_ingredient_id])

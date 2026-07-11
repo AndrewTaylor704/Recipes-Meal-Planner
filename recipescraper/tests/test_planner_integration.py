@@ -97,6 +97,202 @@ def _seed(db_path, family_size=4):
         session.commit()
 
 
+class TestGenerateShortlist:
+    def test_returns_shortlist_and_best_supermarket(self, db_path):
+        _seed(db_path)
+        slug, shortlist = planner_module.generate_shortlist(family_size=4, num_meals=1, seed=1, shortlist_size=10)
+        assert slug == "cheapmart"  # the only fully-covered supermarket in _seed()
+        assert len(shortlist) == 3  # only 3 recipes exist total, all pass filters
+        assert all(isinstance(item, planner_module.ShortlistItem) for item in shortlist)
+
+    def test_buyable_fraction_reflects_full_coverage_at_chosen_supermarket(self, db_path):
+        _seed(db_path)
+        _, shortlist = planner_module.generate_shortlist(family_size=4, num_meals=1, seed=1, shortlist_size=10)
+        assert all(item.buyable_fraction == 1.0 for item in shortlist)
+
+    def test_shortlist_sorted_by_buyable_fraction_descending(self, db_path):
+        _seed(db_path)
+        # PriceyMart only stocks 2 of the 6 ingredients - a real spread of buyable
+        # fractions across the three recipes to verify sort order against.
+        _, shortlist = planner_module.generate_shortlist(
+            family_size=4, num_meals=1, seed=1, shortlist_size=10, supermarkets=["priceymart"],
+        )
+        fractions = [item.buyable_fraction for item in shortlist]
+        assert fractions == sorted(fractions, reverse=True)
+
+    def test_shortlist_size_caps_the_pool(self, db_path):
+        _seed(db_path)
+        _, shortlist = planner_module.generate_shortlist(family_size=4, num_meals=1, seed=1, shortlist_size=2)
+        assert len(shortlist) == 2
+
+    def test_default_shortlist_size_is_a_multiple_of_num_meals(self, db_path):
+        # Regression test: a fixed 50-candidate shortlist regardless of num_meals gave a
+        # 2-meal request the exact same enormous pile of options as a 21-meal one. With
+        # 8 available recipes and num_meals=2, the default (no shortlist_size passed)
+        # should cap at SHORTLIST_SIZE_MULTIPLIER x 2 = 6, not all 8.
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            supermarket = Supermarket(slug="cheapmart", name="CheapMart")
+            session.add(supermarket)
+            session.flush()
+            ingredient = Ingredient(name="onion")
+            session.add(ingredient)
+            session.flush()
+            product = Product(
+                supermarket_id=supermarket.id, external_id="onion",
+                name="CheapMart Onion 500g", url="https://example.com/p", size="500g",
+            )
+            session.add(product)
+            session.flush()
+            product.price_observations.append(PriceObservation(price=1.50))
+            session.add(IngredientProductMatch(ingredient=ingredient, product=product, confidence=90))
+            for i in range(8):
+                recipe = Recipe(
+                    title=f"Onion soup {i}", url=f"https://example.com/onion-soup-{i}",
+                    calories=650, serves=4, courses="dinner|main-course",
+                )
+                session.add(recipe)
+                session.flush()
+                recipe.ingredients.append(RecipeIngredient(ingredient=ingredient, raw_text="onion", quantity=200, unit="g"))
+            session.commit()
+
+        assert planner_module.SHORTLIST_SIZE_MULTIPLIER == 3
+        _, shortlist = planner_module.generate_shortlist(family_size=4, num_meals=2, seed=1)
+
+        assert len(shortlist) == 6
+
+    def test_cuisine_request_offers_a_multiple_of_options_not_just_count(self, db_path):
+        # Regression test: a cuisine_requests={"italian": 1} used to reserve *exactly*
+        # 1 slot for Italian - pre-picking the recipe on the user's behalf rather than
+        # giving them anything to choose from. With 5 Italian recipes available, a
+        # request for 1 should offer SHORTLIST_SIZE_MULTIPLIER x 1 = 3 options.
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            supermarket = Supermarket(slug="cheapmart", name="CheapMart")
+            session.add(supermarket)
+            session.flush()
+            ingredient = Ingredient(name="onion")
+            session.add(ingredient)
+            session.flush()
+            product = Product(
+                supermarket_id=supermarket.id, external_id="onion",
+                name="CheapMart Onion 500g", url="https://example.com/p", size="500g",
+            )
+            session.add(product)
+            session.flush()
+            product.price_observations.append(PriceObservation(price=1.50))
+            session.add(IngredientProductMatch(ingredient=ingredient, product=product, confidence=90))
+            for i in range(5):
+                recipe = Recipe(
+                    title=f"Italian dish {i}", url=f"https://example.com/italian-{i}",
+                    calories=650, serves=4, courses="dinner|main-course", cuisine="italian",
+                )
+                session.add(recipe)
+                session.flush()
+                recipe.ingredients.append(RecipeIngredient(ingredient=ingredient, raw_text="onion", quantity=200, unit="g"))
+            session.commit()
+
+        _, shortlist = planner_module.generate_shortlist(
+            family_size=4, num_meals=1, seed=1, cuisine_requests={"italian": 1},
+        )
+
+        assert len(shortlist) == 3
+        assert all(item.recipe.cuisine == "italian" for item in shortlist)
+
+    def test_no_matching_recipes_raises(self, db_path):
+        _seed(db_path)
+        with pytest.raises(ValueError, match="No recipes match"):
+            planner_module.generate_shortlist(family_size=4, num_meals=1, seed=1, dietary_filters={"vegan": True})
+
+    def test_no_matching_supermarkets_raises(self, db_path):
+        _seed(db_path)
+        with pytest.raises(ValueError, match="No matching supermarkets"):
+            planner_module.generate_shortlist(family_size=4, num_meals=1, seed=1, supermarkets=["nonexistent"])
+
+    def test_lunch_tagged_recipes_excluded_from_shortlist(self, db_path):
+        _seed_with_lunches(db_path)
+        _, shortlist = planner_module.generate_shortlist(family_size=4, num_meals=3, seed=1, shortlist_size=10)
+        titles = {item.recipe.title for item in shortlist}
+        assert titles == {"Chicken and rice", "Broccoli pasta bake", "Salmon and rice"}
+
+
+class TestBuildPlanFromSelection:
+    def test_builds_plan_from_selected_recipe_ids(self, db_path):
+        _seed(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            chosen = session.query(Recipe).filter(Recipe.title.in_(["Chicken and rice", "Broccoli pasta bake"])).all()
+            ids = [r.id for r in chosen]
+
+        plan = planner_module.build_plan_from_selection(ids, family_size=4, supermarket_slug="cheapmart")
+
+        assert {pm.recipe.title for pm in plan.meals} == {"Chicken and rice", "Broccoli pasta bake"}
+        assert all(pm.meal_type == "dinner" for pm in plan.meals)
+        assert plan.ingredient_coverage == 1.0
+
+    def test_recipe_history_is_accessible_after_session_closes(self, db_path):
+        # Regression test: the Streamlit UI reads planned_meal.recipe.history (to show
+        # "cooked 3x, last 2 Jan") after build_plan_from_selection has already returned
+        # and its internal session has closed - if Recipe.history isn't eagerly loaded
+        # inside that session, accessing it afterwards raises DetachedInstanceError
+        # rather than lazily querying (there's no session left to query with).
+        _seed(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            recipe_id = session.query(Recipe).filter_by(title="Chicken and rice").first().id
+
+        plan = planner_module.build_plan_from_selection([recipe_id], family_size=4, supermarket_slug="cheapmart")
+
+        for planned_meal in plan.meals:
+            assert planned_meal.recipe.history == []
+
+    def test_unknown_recipe_id_raises(self, db_path):
+        _seed(db_path)
+        with pytest.raises(ValueError, match="Unknown recipe id"):
+            planner_module.build_plan_from_selection([999999], family_size=4, supermarket_slug="cheapmart")
+
+    def test_unknown_supermarket_raises(self, db_path):
+        _seed(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            recipe_id = session.query(Recipe).first().id
+        with pytest.raises(ValueError, match="Unknown supermarket"):
+            planner_module.build_plan_from_selection([recipe_id], family_size=4, supermarket_slug="nonexistent")
+
+    def test_no_recipes_selected_raises(self, db_path):
+        _seed(db_path)
+        with pytest.raises(ValueError, match="No recipes selected"):
+            planner_module.build_plan_from_selection([], family_size=4, supermarket_slug="cheapmart")
+
+    def test_low_coverage_does_not_raise_just_reports_it(self, db_path):
+        # Unlike generate_plan, a hand-picked selection with poor coverage should be
+        # returned (not raise) - the user already chose these recipes with buyability
+        # hints in front of them, so the UI surfaces this via ingredient_coverage /
+        # unmatched_ingredients instead of a hard failure.
+        _seed(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            recipe_id = session.query(Recipe).filter_by(title="Salmon and rice").first().id
+
+        plan = planner_module.build_plan_from_selection([recipe_id], family_size=4, supermarket_slug="priceymart")
+
+        assert plan.ingredient_coverage < planner_module.MIN_INGREDIENT_COVERAGE
+        assert plan.unmatched_ingredients
+
+    def test_include_lunches_auto_fills_lunch_slot(self, db_path):
+        _seed_with_lunches(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            dinner_id = session.query(Recipe).filter_by(title="Chicken and rice").first().id
+
+        plan = planner_module.build_plan_from_selection(
+            [dinner_id], family_size=4, supermarket_slug="cheapmart", include_lunches=True, num_lunches=1,
+        )
+
+        assert sum(1 for pm in plan.meals if pm.meal_type == "dinner") == 1
+        assert sum(1 for pm in plan.meals if pm.meal_type == "lunch") == 1
+
+
 class TestGeneratePlan:
     def test_picks_the_only_viable_supermarket(self, db_path):
         _seed(db_path)
@@ -312,6 +508,103 @@ class TestPricePlanDimensionMismatch:
             # need (50g, scaled) must appear - not just one of them.
             assert len(shopping_list) == 2
             assert sum(item.packs for item in shopping_list) > 0
+
+
+class TestCheapestPurchaseOption:
+    """Unit tests for the cost-per-unit / bulk-buying optimisation: picking whichever
+    matched product+pack-count combination is cheapest in total for the amount actually
+    needed, not just whichever single pack has the lowest sticker price."""
+
+    def test_picks_bigger_pack_when_cheaper_in_total(self):
+        from mealplanner.units import Quantity
+
+        small_pack = Product(name="Rice 500g", size="500g")
+        big_pack = Product(name="Rice 1kg", size="1kg")
+        # Needing 1kg: 2x 500g @ £1.20 = £2.40, vs 1x 1kg @ £1.80 - the big pack wins
+        # even though its own sticker price (£1.80) is higher than the small one's (£1.20).
+        priced = [(small_pack, 1.20), (big_pack, 1.80)]
+
+        product, price, packs, leftover = planner_module._cheapest_purchase_option(
+            priced, Quantity(1000, "g")
+        )
+
+        assert product is big_pack
+        assert packs == 1
+        assert price == 1.80
+
+    def test_picks_cheaper_single_pack_when_only_one_is_needed(self):
+        from mealplanner.units import Quantity
+
+        small_pack = Product(name="Rice 500g", size="500g")
+        big_pack = Product(name="Rice 1kg", size="1kg")
+        # Needing only 300g: one small pack (£1.20) covers it, one big pack (£1.80)
+        # would too but costs more for no benefit - the small pack should win here.
+        priced = [(small_pack, 1.20), (big_pack, 1.80)]
+
+        product, price, packs, leftover = planner_module._cheapest_purchase_option(
+            priced, Quantity(300, "g")
+        )
+
+        assert product is small_pack
+        assert packs == 1
+
+    def test_single_candidate_is_returned(self):
+        from mealplanner.units import Quantity
+
+        only_option = Product(name="Rice 500g", size="500g")
+
+        product, price, packs, leftover = planner_module._cheapest_purchase_option(
+            [(only_option, 1.20)], Quantity(1000, "g")
+        )
+
+        assert product is only_option
+        assert packs == 2  # 1000g needed / 500g pack, rounded up
+
+
+class TestPricePlanBulkBuying:
+    def test_prefers_larger_pack_across_combined_recipe_demand(self, db_path):
+        # Two recipes each need rice, and their combined weekly demand (1kg) is exactly
+        # where the bug would bite: naively picking the cheapest *single pack* (500g @
+        # £1.20) and buying two of them costs £2.40, when a single 1kg pack at £1.80
+        # covers the same combined need for less.
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            mart = Supermarket(slug="testmart", name="TestMart")
+            session.add(mart)
+            session.flush()
+
+            rice = Ingredient(name="rice")
+            session.add(rice)
+            session.flush()
+
+            small_pack = Product(supermarket_id=mart.id, external_id="rice-500g", name="Rice 500g", url="https://example.com/p1", size="500g")
+            big_pack = Product(supermarket_id=mart.id, external_id="rice-1kg", name="Rice 1kg", url="https://example.com/p2", size="1kg")
+            session.add_all([small_pack, big_pack])
+            session.flush()
+            small_pack.price_observations.append(PriceObservation(price=1.20))
+            big_pack.price_observations.append(PriceObservation(price=1.80))
+            session.add(IngredientProductMatch(ingredient=rice, product=small_pack, confidence=90))
+            session.add(IngredientProductMatch(ingredient=rice, product=big_pack, confidence=90))
+
+            recipe_a = Recipe(title="Recipe A", url="https://example.com/a", calories=500, serves=4, courses="dinner|main-course")
+            recipe_a.ingredients.append(RecipeIngredient(ingredient=rice, raw_text="250g rice", quantity=250, unit="g"))
+            recipe_b = Recipe(title="Recipe B", url="https://example.com/b", calories=500, serves=4, courses="dinner|main-course")
+            recipe_b.ingredients.append(RecipeIngredient(ingredient=rice, raw_text="250g rice", quantity=250, unit="g"))
+            session.add_all([recipe_a, recipe_b])
+            session.commit()
+
+            # family_size == serves, so scale is 1:1 - combined need is 250 + 250 = 500g
+            # per recipe... doubled by needing it named the same way; use family_size=8
+            # (2x serves) so the combined scaled need lands exactly on 1kg.
+            shopping_list, unmatched, total_cost = planner_module._price_plan_at_supermarket(
+                session, [recipe_a, recipe_b], family_size=8, supermarket=mart
+            )
+
+            assert len(shopping_list) == 1
+            item = shopping_list[0]
+            assert item.product_name == "Rice 1kg"
+            assert item.packs == 1
+            assert item.line_cost == 1.80
 
 
 class TestShoppingListStoreCupboardFlag:
@@ -533,6 +826,39 @@ class TestDietaryRequestsAndExclusions:
             family_size=4, num_meals=2, seed=1, excluded_dietary_flags=["vegetarian"],
         )
         assert all(not pm.recipe.vegetarian for pm in plan.meals)
+
+
+class TestBritishSiteBias:
+    def test_default_bias_reserves_the_only_slot_for_a_british_source(self, db_path):
+        # _seed()'s recipes all default to source="bbcgoodfood" (the Recipe model
+        # default) - retag one as a non-British source so there's something for the
+        # bias to prefer against.
+        _seed(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            session.query(Recipe).filter_by(title="Salmon and rice").update({"source": "archanaskitchen"})
+            session.commit()
+
+        # num_meals=1 -> default british_meal_target rounds to 1, reserving the sole
+        # slot for a British-sourced recipe regardless of random seed.
+        for seed in range(10):
+            plan = planner_module.generate_plan(family_size=4, num_meals=1, seed=seed)
+            assert plan.meals[0].recipe.title != "Salmon and rice"
+
+    def test_british_meal_target_zero_allows_non_british_to_be_picked(self, db_path):
+        _seed(db_path)
+        engine = create_engine(f"sqlite:///{db_path}")
+        with Session(engine) as session:
+            session.query(Recipe).filter_by(title="Salmon and rice").update({"source": "archanaskitchen"})
+            session.commit()
+
+        picked_non_british = any(
+            planner_module.generate_plan(
+                family_size=4, num_meals=1, seed=seed, british_meal_target=0
+            ).meals[0].recipe.title == "Salmon and rice"
+            for seed in range(10)
+        )
+        assert picked_non_british
 
 
 class TestMarkPlanCookedHistory:

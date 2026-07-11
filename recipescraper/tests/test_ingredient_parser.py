@@ -88,3 +88,38 @@ def test_bare_quantity_only_string_is_not_empty_name():
     p = parse_ingredient("2")
     assert p.quantity == 2.0
     assert p.name == ""
+
+
+def test_strips_leading_prep_word():
+    # Unlike BBC Good Food's "onion, finely chopped" phrasing, several other sources
+    # put the prep word first: "shredded chicken breast".
+    p = parse_ingredient("can shredded chicken breast,")
+    assert p.unit == "can"
+    assert p.name == "chicken breast"
+
+
+def test_strips_unmatched_trailing_parenthesis():
+    p = parse_ingredient("pieces dried wood ear mushrooms )")
+    assert p.unit == "pieces"
+    assert "(" not in p.name and ")" not in p.name
+    # "dried" is deliberately kept, not stripped as a leading prep word - dried wood ear
+    # mushrooms are a genuinely different product/nutrition profile than fresh ones.
+    assert p.name == "dried wood ear mushrooms"
+
+
+def test_strips_stray_trailing_comma():
+    p = parse_ingredient("ounces pepper jack cheese,")
+    assert p.unit == "ounces"
+    assert p.name == "pepper jack cheese"
+
+
+def test_strips_of_after_unit():
+    p = parse_ingredient("piece of potato")
+    assert p.unit == "piece"
+    assert p.name == "potato"
+
+
+def test_recognizes_plural_gram_unit():
+    p = parse_ingredient("grams currants")
+    assert p.unit == "grams"
+    assert p.name == "currants"

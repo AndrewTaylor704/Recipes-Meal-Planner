@@ -50,11 +50,19 @@ def parse_size(raw):
     return raw.split("Ordinarily")[0].strip() or None
 
 
-def scroll_and_harvest(driver, url, max_scrolls=400, stable_limit=5):
+def scroll_and_harvest(driver, url, max_scrolls=2500, stable_limit=5):
     """Loads url, then repeatedly scrolls and re-reads the virtualized grid, accumulating
     every tile seen along the way (keyed by href) until no new tile has appeared for
     `stable_limit` consecutive rounds - a single scroll-to-bottom only ever captures
-    whatever's on screen at that instant, dropping everything scrolled past earlier."""
+    whatever's on screen at that instant, dropping everything scrolled past earlier.
+
+    max_scrolls is a runaway guard, not the expected stopping mechanism - categories
+    should end via the stable_limit check when the grid stops yielding new tiles.
+    The old cap of 400 was silently truncating every large category at ~2,750 products
+    (Ocado's six biggest categories all "ended" within 13 items of each other - real
+    category sizes don't cluster like that), while small categories were never
+    affected since they hit stable_limit long before the cap. 2500 scrolls covers
+    ~17,000+ products per category before the guard kicks in."""
     driver.get(url)
     time.sleep(3)
 

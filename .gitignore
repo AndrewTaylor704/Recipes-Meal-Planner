@@ -1,5 +1,12 @@
 pip inenv/
 
+# Recipes Meal Planner - local caches, downloaded external datasets, and per-user
+# runtime state, none of which belong in version control.
+recipescraper/.recipe_cache/
+recipescraper/.usda_cache/
+recipescraper/user_preferences.json
+recipescraper/streamlit_plan.pdf
+
 # Created by https://www.toptal.com/developers/gitignore/api/python
 # Edit at https://www.toptal.com/developers/gitignore?templates=python
 

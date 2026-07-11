@@ -8,12 +8,14 @@ Usage:
 
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 
 from fpdf import FPDF
 
 from mealplanner.models import Recipe
 from mealplanner.planner import WeeklyPlan
+from mealplanner.recipe_enrichment import RecipeEnrichment, enrich_recipes
 
 _MARGIN = 15
 _WINDOWS_ARIAL = Path(r"C:\Windows\Fonts\arial.ttf")
@@ -65,6 +67,12 @@ def export_plan_to_pdf(plan: WeeklyPlan, family_size: int, path: str) -> str:
     pdf.set_auto_page_break(auto=True, margin=_MARGIN)
     pdf.set_margins(_MARGIN, _MARGIN, _MARGIN)
 
+    # Best-effort live fetch of each recipe's original page for a faithful, step-by-step
+    # method and a hero photo - never stored in the DB (see recipe_enrichment.py), so a
+    # network hiccup or an unparseable page just falls back to the flattened DB method
+    # and no photo below, rather than failing the export.
+    enrichments = enrich_recipes([pm.recipe for pm in plan.meals])
+
     # --- Shopping list page(s) ---
     pdf.add_page()
     pdf.set_font(pdf.font_name, "B", 18)
@@ -112,15 +120,25 @@ def export_plan_to_pdf(plan: WeeklyPlan, family_size: int, path: str) -> str:
     # --- One recipe card per meal ---
     for planned_meal in plan.meals:
         recipe = planned_meal.recipe
+        enrichment = enrichments.get(recipe.id) or RecipeEnrichment()
         pdf.add_page()
         pdf.set_font(pdf.font_name, "B", 16)
         pdf.multi_cell(0, 9, f"{recipe.title}  ({planned_meal.meal_type.title()})", new_x="LMARGIN", new_y="NEXT")
+
+        if enrichment.image_bytes:
+            try:
+                pdf.image(BytesIO(enrichment.image_bytes), w=90)
+                pdf.ln(2)
+            except Exception:
+                # A malformed/unsupported image shouldn't sink the whole recipe card.
+                pass
 
         pdf.set_font(pdf.font_name, "", 10)
         pdf.set_text_color(90, 90, 90)
         meta_bits = []
         if recipe.calories:
-            meta_bits.append(f"{recipe.calories:.0f} kcal/serving")
+            cal_est = " (est.)" if recipe.nutrition_estimated else ""
+            meta_bits.append(f"{recipe.calories:.0f} kcal/serving{cal_est}")
         if recipe.prep_time_mins or recipe.cook_time_mins:
             est = " (est.)" if recipe.times_inferred else ""
             meta_bits.append(f"Prep {recipe.prep_time_mins or 0} min + Cook {recipe.cook_time_mins or 0} min{est}")
@@ -141,7 +159,15 @@ def export_plan_to_pdf(plan: WeeklyPlan, family_size: int, path: str) -> str:
         pdf.set_font(pdf.font_name, "B", 12)
         pdf.cell(0, 7, "Method", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font(pdf.font_name, "", 10)
-        pdf.multi_cell(0, 6, recipe.method or "(no method recorded)")
+        if enrichment.steps:
+            # A real numbered list from the live-fetched original page, rather than the
+            # DB's flattened, comma-stripped method string - faithfully reproduces
+            # step-by-step instructions instead of one run-on paragraph.
+            for i, step in enumerate(enrichment.steps, start=1):
+                pdf.set_x(pdf.l_margin + 4)
+                pdf.multi_cell(0, 6, f"{i}. {step}", new_x="LMARGIN", new_y="NEXT")
+        else:
+            pdf.multi_cell(0, 6, recipe.method or "(no method recorded)")
 
     pdf.output(path)
     return path

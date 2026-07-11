@@ -66,6 +66,22 @@ DOWNLOAD_DELAY = 1.0
 #    "recipescraper.pipelines.RecipescraperPipeline": 300,
 #}
 
+# INFO rather than the default DEBUG - Scrapy's own DEBUG level is reasonable (one
+# short "Crawled (200) <url>" line per page), but the default LOG_LEVEL also governs
+# every third-party logger Scrapy doesn't explicitly configure, including Selenium's -
+# and Selenium's remote_connection logger dumps the *entire raw HTTP response body*
+# (i.e. the full page HTML) at DEBUG level for every single request. Across a long
+# Selenium-driven crawl this alone produced a 1.7GB log file for one run. The explicit
+# per-logger overrides below are kept anyway, in case LOG_LEVEL is ever raised back to
+# DEBUG for troubleshooting a specific spider.
+LOG_LEVEL = "INFO"
+
+import logging as _logging
+
+_logging.getLogger("selenium.webdriver.remote.remote_connection").setLevel(_logging.WARNING)
+_logging.getLogger("urllib3").setLevel(_logging.WARNING)
+_logging.getLogger("urllib3.connectionpool").setLevel(_logging.WARNING)
+
 # Enable and configure the AutoThrottle extension (disabled by default)
 # See https://docs.scrapy.org/en/latest/topics/autothrottle.html
 AUTOTHROTTLE_ENABLED = True

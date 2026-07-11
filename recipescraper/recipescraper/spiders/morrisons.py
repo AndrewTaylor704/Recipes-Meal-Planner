@@ -19,10 +19,9 @@ CATEGORIES = {
     "dietary-lifestyle-foods": "https://groceries.morrisons.com/categories/dietary-lifestyle-foods/192319?sortBy=favorite",
     "world-foods": "https://groceries.morrisons.com/categories/world-foods/182137?sortBy=favorite",
     "drinks": "https://groceries.morrisons.com/categories/drinks/103644?sortBy=favorite",
-    "baby-toddler": "https://groceries.morrisons.com/categories/baby-toddler/177598?sortBy=favorite",
-    "household": "https://groceries.morrisons.com/categories/household/102063?sortBy=favorite",
-    "pet-shop": "https://groceries.morrisons.com/categories/pet-shop/102207?sortBy=favorite",
 }
+# Deliberately excluded: baby-toddler, household, pet-shop - none of these are food. See
+# mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS for the equivalent filter at load time.
 
 BASE_URL = "https://groceries.morrisons.com"
 

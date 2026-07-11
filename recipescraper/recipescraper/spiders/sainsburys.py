@@ -15,19 +15,20 @@ from ._selenium_base import SeleniumSpider
 # top-level seeds, rather than treating those seeds as complete listings.
 
 SEED_CATEGORIES = [
-    "baby-and-toddler/c:1018771",
     "bakery/c:1018859",
     "dairy-eggs-and-chilled/c:1019184",
     "dietary-and-world-foods/c:1019265",
     "food-cupboard/c:1019883",
     "frozen/c:1020001",
     "fruit-and-vegetables/c:1020082",
-    "household/c:1020324",
     "meat-and-fish/c:1020388",
-    "toiletries-and-health/c:1020827",
     "drinks/c:1019388",
     "chilled-food/c:1019093",
 ]
+# Deliberately excluded: baby-and-toddler, household, toiletries-and-health - none of
+# these are food, so a fabric-conditioner-scented-lime never has any business matching a
+# recipe's "lime" ingredient in the first place. See mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS
+# for the equivalent belt-and-suspenders filter at load time.
 
 MAX_DEPTH = 3
 _CATEGORY_LINK_RE = re.compile(r'href="(/gol-ui/groceries/[a-z0-9\-/]+/c:(\d+))"')

@@ -8,9 +8,18 @@ import scrapy
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from mealplanner.ingredient_parser import parse_ingredient
 
-# Jamie Oliver's own pagination/"load more" is JS-driven and not reliably crawlable, so
-# instead this unions several distinct, stable category listing pages - all picked to be
-# savoury dinner-appropriate (no cake/baking/cookies categories) - to discover recipes.
+# This unions several distinct, stable category listing pages - all picked to be savoury
+# dinner-appropriate (no cake/baking/cookies categories) - to discover recipes.
+#
+# Despite the visible "load more" button being JS-driven, the same content is also
+# available via a plain "?page=N" query param (confirmed empirically: chicken/?page=2
+# returns genuinely different recipes, only ~44% overlapping with page 1) - this was
+# previously assumed uncrawlable and only page 1 of each category was ever fetched,
+# missing the vast majority of each category (e.g. "chicken" alone has ~400 recipes
+# across its full pagination vs the ~40-60 visible on page 1). Pagination past the real
+# last page wraps back around to page 1's content rather than returning empty, so
+# stopping has to compare against every href already seen for *this* category, not just
+# check whether the page returned any recipe links at all.
 CATEGORY_URLS = [
     "https://www.jamieoliver.com/recipes/beef/",
     "https://www.jamieoliver.com/recipes/chicken/",
@@ -21,6 +30,7 @@ CATEGORY_URLS = [
     "https://www.jamieoliver.com/recipes/school-night-suppers/",
     "https://www.jamieoliver.com/recipes/family-favourites/",
 ]
+MAX_PAGES_PER_CATEGORY = 40
 
 _RECIPE_LINK_RE = re.compile(r"^/recipes/[a-z0-9-]+/[a-z0-9-]+/$")
 _DURATION_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?")
@@ -36,14 +46,36 @@ class JamieOliverSpider(scrapy.Spider):
         "DOWNLOAD_DELAY": 0.5,
     }
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Keyed by category base URL - pagination past the real last page wraps back
+        # around to page 1's recipes rather than returning empty, so "stop" means "this
+        # page had zero hrefs not already seen for this category", not "zero hrefs".
+        self.seen_by_category: dict[str, set[str]] = {}
+
     async def start(self):
         for url in CATEGORY_URLS:
-            yield scrapy.Request(url, callback=self.parse)
+            self.seen_by_category[url] = set()
+            yield scrapy.Request(url, callback=self.parse, meta={"base_url": url, "page": 1})
 
     def parse(self, response):
-        for href in response.css("a::attr(href)").getall():
-            if _RECIPE_LINK_RE.match(href):
-                yield scrapy.Request(response.urljoin(href), callback=self.parse_recipe)
+        base_url = response.meta["base_url"]
+        page = response.meta["page"]
+        seen = self.seen_by_category[base_url]
+
+        new_hrefs = [
+            href for href in response.css("a::attr(href)").getall()
+            if _RECIPE_LINK_RE.match(href) and href not in seen
+        ]
+        for href in new_hrefs:
+            seen.add(href)
+            yield scrapy.Request(response.urljoin(href), callback=self.parse_recipe)
+
+        if new_hrefs and page < MAX_PAGES_PER_CATEGORY:
+            yield scrapy.Request(
+                f"{base_url}?page={page + 1}", callback=self.parse,
+                meta={"base_url": base_url, "page": page + 1},
+            )
 
     def parse_recipe(self, response):
         recipe = self.extract_recipe_jsonld(response)

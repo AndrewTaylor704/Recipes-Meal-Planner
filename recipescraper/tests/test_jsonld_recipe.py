@@ -112,6 +112,39 @@ class TestExtractInstructions:
         assert jld.extract_instructions(instructions) == ""
 
 
+class TestExtractInstructionSteps:
+    def test_plain_string_becomes_single_step(self):
+        assert jld.extract_instruction_steps("Do the thing.") == ["Do the thing."]
+
+    def test_preserves_step_boundaries_unlike_extract_instructions(self):
+        # The whole point of this function: callers that want a real numbered list (the
+        # PDF export) need the steps kept separate, not flattened into one paragraph.
+        instructions = [
+            {"@type": "HowToStep", "text": "Step one."},
+            {"@type": "HowToStep", "text": "Step two."},
+        ]
+        assert jld.extract_instruction_steps(instructions) == ["Step one.", "Step two."]
+
+    def test_nested_howto_sections_flatten_to_a_flat_step_list(self):
+        instructions = [
+            {"@type": "HowToSection", "name": "Prep", "itemListElement": [
+                {"@type": "HowToStep", "text": "Chop onions."},
+                {"@type": "HowToStep", "text": "Mince garlic."},
+            ]},
+            {"@type": "HowToStep", "text": "Combine and cook."},
+        ]
+        assert jld.extract_instruction_steps(instructions) == [
+            "Chop onions.", "Mince garlic.", "Combine and cook.",
+        ]
+
+    def test_empty_or_none_returns_empty_list(self):
+        assert jld.extract_instruction_steps(None) == []
+        assert jld.extract_instruction_steps([]) == []
+
+    def test_empty_string_returns_empty_list(self):
+        assert jld.extract_instruction_steps("") == []
+
+
 class TestDietFlagsFromSuitableForDiet:
     def test_bare_enum_name(self):
         assert jld.diet_flags_from_suitable_for_diet("VegetarianDiet") == {"vegetarian": True}

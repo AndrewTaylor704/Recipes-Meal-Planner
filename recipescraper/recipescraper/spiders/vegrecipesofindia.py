@@ -6,9 +6,10 @@ from parsel import Selector
 
 from mealplanner.ingredient_parser import parse_ingredient
 
-from ._virtualized_grid import make_headless_driver
 from . import _jsonld_recipe as jld
 from . import _sitemap
+from ._selenium_pool import DriverPool, fetch
+from scrapy.utils.defer import deferred_to_future
 
 # Dassana's Veg Recipes of India - 1500+ vegetarian/vegan Indian recipes, standard
 # WordPress/Yoast sitemap index (post-sitemap1.xml through post-sitemap8.xml). Since the
@@ -23,19 +24,30 @@ from . import _sitemap
 # is driven through a real Chrome instance instead of Scrapy's downloader.
 SITEMAP_URL = "https://www.vegrecipesofindia.com/sitemap_index.xml"
 
+# How many headless Chrome instances fetch pages concurrently - see _selenium_pool.py.
+# Kept modest (not just "as many as CPU allows"): running all 4 of these WAF-protected
+# spiders at once (see run_full_refresh.py) multiplies this by 4, and a POOL_SIZE of 4
+# each (16 total Chrome instances) measurably starved system memory in practice - each
+# instance is a real browser process (~150-300MB, more with multiple renderer/GPU
+# child processes), not a lightweight thread.
+POOL_SIZE = 2
+
 
 class VegRecipesOfIndiaSpider(scrapy.Spider):
     name = "vegrecipesofindia"
     allowed_domains = ["vegrecipesofindia.com"]
     custom_settings = {
         "FEEDS": {"vegrecipesofindia.csv": {"format": "csv", "overwrite": True}},
-        "CONCURRENT_REQUESTS": 4,
-        "DOWNLOAD_DELAY": 0.5,
+        "CONCURRENT_REQUESTS": POOL_SIZE,
+        # Twisted's reactor thread pool is what deferToThread (see _selenium_pool.fetch)
+        # actually runs on - without raising this, its default max (10) would silently
+        # cap concurrency regardless of POOL_SIZE for a larger pool.
+        "REACTOR_THREADPOOL_MAXSIZE": POOL_SIZE + 2,
     }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.driver = None
+        self.pool = DriverPool(POOL_SIZE)
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
@@ -44,17 +56,16 @@ class VegRecipesOfIndiaSpider(scrapy.Spider):
         return spider
 
     def spider_closed(self, spider):
-        if self.driver is not None:
-            self.driver.quit()
+        self.pool.quit_all()
 
     async def start(self):
         yield self._selenium_request(SITEMAP_URL, "sitemap")
 
-    def parse(self, response):
-        yield from self._handle(response.meta["url"], response.meta["kind"])
+    async def parse(self, response):
+        return await self._handle(response.meta["url"], response.meta["kind"])
 
-    def parse_error(self, failure):
-        yield from self._handle(failure.request.meta["url"], failure.request.meta["kind"])
+    async def parse_error(self, failure):
+        return await self._handle(failure.request.meta["url"], failure.request.meta["kind"])
 
     def _selenium_request(self, url, kind):
         # The dummy request's own response is never used (see module docstring) - only
@@ -66,22 +77,27 @@ class VegRecipesOfIndiaSpider(scrapy.Spider):
             dont_filter=True,
         )
 
-    def _handle(self, url, kind):
-        if self.driver is None:
-            self.driver = make_headless_driver()
-        self.driver.get(url)
-        html = self.driver.page_source
-        sel = Selector(text=html)
+    async def _handle(self, url, kind):
+        # Awaited rather than returned as a bare Deferred (Scrapy warns that's
+        # deprecated) - this is what actually lets several of these run concurrently:
+        # the blocking browser navigation happens on Twisted's thread pool (see
+        # _selenium_pool.fetch), not on the reactor thread that would otherwise
+        # serialize every spider callback.
+        html = await deferred_to_future(fetch(self.pool, url))
+        return self._process_page(html, url, kind)
 
+    def _process_page(self, html, url, kind):
+        sel = Selector(text=html)
+        results = []
         if kind == "sitemap":
             locs = _sitemap.extract_locs(html)
             next_kind = "sitemap" if _sitemap.is_sitemap_index(html) else "recipe"
-            for loc in locs:
-                yield self._selenium_request(loc, next_kind)
+            results.extend(self._selenium_request(loc, next_kind) for loc in locs)
         else:
             item = self._build_item(sel, url)
             if item is not None:
-                yield item
+                results.append(item)
+        return results
 
     def _build_item(self, sel, url):
         recipe = jld.extract_recipe_jsonld(sel)

@@ -16,10 +16,19 @@ from ._selenium_base import SeleniumSpider
 
 CATEGORIES = [
     "fresh-food", "bakery", "frozen-food", "treats-and-snacks", "food-cupboard",
-    "drinks", "baby-and-toddler", "health-and-beauty", "pets", "household",
+    "drinks",
 ]
+# Deliberately excluded: baby-and-toddler, health-and-beauty, pets, household - none of
+# these are food. See mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS for the equivalent
+# filter at load time.
 
-_PAGE_NUM_RE = re.compile(r"[?&]page=(\d+)")
+# Tesco's pagination hrefs HTML-escape their ampersands ("...&amp;page=417&amp;..."),
+# so a bare "[?&]" immediately before "page=" never matches - the character right
+# before "page=" is the ";" that ends "&amp;", not "&" itself. This silently found zero
+# page links on every category, making last_page_number() default to 1 and truncating
+# every category to its first page. "page=" alone (no lookbehind) catches both the
+# escaped and unescaped forms.
+_PAGE_NUM_RE = re.compile(r"page=(\d+)")
 
 
 class TescoSpider(SeleniumSpider):

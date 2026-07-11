@@ -15,8 +15,10 @@ from ._selenium_base import SeleniumSpider
 
 SEED_CATEGORIES = [
     "fresh_and_chilled", "food_cupboard", "frozen", "bakery", "beer_wine_and_spirits",
-    "household", "pet", "tea_coffee_and_soft_drinks", "dietary_and_lifestyle",
+    "tea_coffee_and_soft_drinks", "dietary_and_lifestyle",
 ]
+# Deliberately excluded: household, pet - neither is food. See
+# mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS for the equivalent filter at load time.
 
 MAX_DEPTH = 3
 _CATEGORY_LINK_RE = re.compile(r'href="(/ecom/shop/browse/groceries/[a-z_]+(?:/[a-z_]+){1,3})"')

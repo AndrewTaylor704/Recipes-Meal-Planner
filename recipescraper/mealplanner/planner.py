@@ -16,7 +16,9 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, selectinload
 
+from mealplanner.cuisines import expand_cuisine_keywords
 from mealplanner.etl import DB_PATH
+from mealplanner.meal_balance import classify_balance
 from mealplanner.models import IngredientProductMatch, MealHistory, Product, Recipe, RecipeIngredient, Supermarket
 from mealplanner.units import Quantity, packs_required, parse_ingredient_quantity, parse_product_size
 
@@ -29,6 +31,15 @@ DIETARY_FLAGS = (
     "freezable", "low_sugar", "gluten_free", "dairy_free", "egg_free", "keto", "low_carb",
     "high_fibre", "low_salt", "nut_free", "low_saturated_fat",
 )
+
+# bbcgoodfood is this project's original/largest source and the two other UK-focused
+# sites (Jamie Oliver, Olive Magazine) - biasing toward these by default keeps a typical
+# week recognisably "British home cooking" rather than default-random across 25+ scraped
+# sources, while still letting cuisine_requests/included_cuisines override it explicitly.
+BRITISH_SOURCES = {"bbcgoodfood", "jamieoliver", "olivemagazine"}
+# 4.5 British meals out of a 7-meal week (the number the bias was calibrated against) -
+# scaled proportionally for other planning periods, rounded to the nearest whole meal.
+DEFAULT_BRITISH_FRACTION = 4.5 / 7
 
 MIN_MATCH_CONFIDENCE = 65.0
 MIN_INGREDIENT_COVERAGE = 0.5  # a supermarket plan needs to cover at least this fraction
@@ -51,12 +62,28 @@ class ShoppingLineItem:
     is_deal: bool = False  # current price is >=10% below this product's historical average
     is_store_cupboard: bool = False  # a staple (oil, salt, spices) typically already on
                                       # hand, vs. bought fresh for this week's meals
+    # The exact (ingredient, product) pairing this line came from - not shown to the
+    # user directly, but needed so the UI can let them flag a specific line as a wrong
+    # match (see mealplanner.corrections) without having to re-derive which database
+    # rows a plain ingredient/product *name* pairing actually came from.
+    ingredient_id: int = 0
+    product_id: int = 0
 
 
 @dataclass
 class PlannedMeal:
     recipe: Recipe
     meal_type: str  # "dinner" or "lunch"
+
+
+@dataclass
+class ShortlistItem:
+    recipe: Recipe
+    buyable_fraction: float  # fraction of this recipe's own ingredients matchable at
+                              # the shortlist's chosen supermarket - not a guarantee (the
+                              # actual shopping list is computed from whatever the user
+                              # ends up picking), just a per-recipe hint so obviously bad
+                              # bets are visibly distinguishable from good ones.
 
 
 @dataclass
@@ -146,9 +173,9 @@ def _passes_filters(
             planned_at = planned_at.replace(tzinfo=timezone.utc)
         if planned_at >= cutoff:
             return False
-    if included_cuisines and not any(_matches_cuisine(recipe, c) for c in included_cuisines):
+    if included_cuisines and not any(_matches_cuisine_request(recipe, c) for c in included_cuisines):
         return False
-    if excluded_cuisines and any(_matches_cuisine(recipe, c) for c in excluded_cuisines):
+    if excluded_cuisines and any(_matches_cuisine_request(recipe, c) for c in excluded_cuisines):
         return False
     return True
 
@@ -163,6 +190,16 @@ def _matches_cuisine(recipe: Recipe, keyword: str) -> bool:
         return keyword in recipe.cuisine.lower()
     haystack = f"{recipe.title or ''} {recipe.keywords or ''}".lower()
     return keyword in haystack
+
+
+def _matches_cuisine_request(recipe: Recipe, name: str) -> bool:
+    """Like _matches_cuisine, but first expands a canonical cuisine name (e.g. "Indian")
+    into its full set of raw-value keywords (see mealplanner.cuisines) - otherwise
+    "Indian" alone would only match recipes literally tagged "indian", missing every
+    regional Indian recipe tagged "Punjabi", "Gujarati", "Andhra", etc. A name that isn't
+    a known canonical entry (e.g. a free-form CLI/API string) falls back to matching
+    itself directly, unchanged from the old single-keyword behaviour."""
+    return any(_matches_cuisine(recipe, kw) for kw in expand_cuisine_keywords(name))
 
 
 def _is_lunch_candidate(recipe: Recipe) -> bool:
@@ -198,14 +235,27 @@ class _WeekBuilder:
     recipes/ingredients are already in the basket) shared across calls so that cuisine-
     reserved slots and the general fill both contribute to the same variety/waste scoring."""
 
+    # buyable is scored as len(shared)/len(ingredients) - literally 1.0 only for a recipe
+    # every single ingredient of which matches a product. At a smaller-catalogue store
+    # (Aldi: ~385 recipes hit that bar, vs ~2,500-3,200 at Tesco/Ocado - verified against
+    # the live DB) that made buyable's 1.2x weight (the single heaviest scoring term)
+    # collapse the effective candidate pool down to a few hundred recipes, so the same
+    # small cluster kept winning every "Find meal options" click. A recipe missing 1-2
+    # minor ingredients out of a dozen is realistically just as shoppable as one missing
+    # none, so buyable now *saturates* at this fraction - anything at or above it gets the
+    # full score, widening Aldi's effectively-equivalent pool roughly 5x (to ~2,000)
+    # without weakening the penalty for recipes that are genuinely poorly covered.
+    BUYABLE_SATURATION_THRESHOLD = 0.8
+
     def __init__(
         self,
         target_calories_per_meal: float,
         rng: random.Random,
         matchable_ingredient_ids: set[int],
         allow_repeats: bool = False,
-        top_k: int = 12,
+        top_k: int = 20,
         target_protein_g_per_meal: float | None = None,
+        recently_shown_ids: set[int] | None = None,
     ):
         self.target_calories_per_meal = target_calories_per_meal
         self.rng = rng
@@ -213,6 +263,11 @@ class _WeekBuilder:
         self.allow_repeats = allow_repeats
         self.top_k = top_k
         self.target_protein_g_per_meal = target_protein_g_per_meal
+        # A soft penalty, not a hard exclude - recipes the last shortlist/plan already
+        # surfaced (whether or not the user picked them) score a bit lower so they don't
+        # immediately resurface on the next regenerate, but can still appear if the
+        # eligible pool is thin rather than the picker running out of options entirely.
+        self.recently_shown_ids = recently_shown_ids or set()
         self.chosen: list[Recipe] = []
         self.used_ids: set[int] = set()
         self.ingredient_pool: set[str] = set()
@@ -220,6 +275,7 @@ class _WeekBuilder:
         # fill() calls _score() once per remaining candidate on every slot - without this
         # cache the same sets get rebuilt from scratch up to num_meals times per recipe.
         self._ingredient_sets_cache: dict[int, tuple[set[str], set[int]]] = {}
+        self._balance_cache: dict[int, set[str]] = {}
 
     def _ingredient_sets(self, recipe: Recipe) -> tuple[set[str], set[int]]:
         cached = self._ingredient_sets_cache.get(recipe.id)
@@ -229,6 +285,13 @@ class _WeekBuilder:
                 {ri.ingredient_id for ri in recipe.ingredients},
             )
             self._ingredient_sets_cache[recipe.id] = cached
+        return cached
+
+    def _balance_categories(self, recipe: Recipe) -> set[str]:
+        cached = self._balance_cache.get(recipe.id)
+        if cached is None:
+            cached = classify_balance([ri.ingredient.name for ri in recipe.ingredients])
+            self._balance_cache[recipe.id] = cached
         return cached
 
     def _score(self, recipe: Recipe) -> float:
@@ -244,8 +307,20 @@ class _WeekBuilder:
         protein_fit = 0.0
         if self.target_protein_g_per_meal and recipe.protein_g:
             protein_fit = -abs(recipe.protein_g - self.target_protein_g_per_meal) / self.target_protein_g_per_meal
-        buyable = len(recipe_ingredient_ids & self.matchable_ingredient_ids) / max(1, len(recipe_ingredient_ids))
-        return calorie_fit + 0.4 * overlap + favorite_bonus + rating_bias + 1.2 * buyable + 0.5 * protein_fit
+        raw_buyable = len(recipe_ingredient_ids & self.matchable_ingredient_ids) / max(1, len(recipe_ingredient_ids))
+        buyable = min(raw_buyable / self.BUYABLE_SATURATION_THRESHOLD, 1.0)
+        # A soft "slightly prefer a balanced plate" nudge, not a filter - a recipe
+        # missing a category (e.g. a naturally veg-light stew) is never excluded, just
+        # scored a bit lower relative to one covering protein+carbs+veg. Weighted well
+        # below favourites/buyability so it only breaks near-ties rather than dominating.
+        balance_bonus = 0.05 * len(self._balance_categories(recipe))
+        # See recently_shown_ids' docstring above - a soft nudge away from whatever the
+        # last shortlist/plan already put in front of the user, not an exclusion.
+        recently_shown_penalty = -0.5 if recipe.id in self.recently_shown_ids else 0.0
+        return (
+            calorie_fit + 0.4 * overlap + favorite_bonus + rating_bias + 1.2 * buyable
+            + 0.5 * protein_fit + balance_bonus + recently_shown_penalty
+        )
 
     def fill(self, candidates: list[Recipe], num_meals: int) -> None:
         """Greedily picks num_meals recipes from candidates, at each step picking
@@ -269,6 +344,26 @@ class _WeekBuilder:
             self.chosen.append(pick)
             self.used_ids.add(pick.id)
             self.ingredient_pool.update(ri.ingredient.name for ri in pick.ingredients)
+
+
+def _cheapest_purchase_option(
+    priced: list[tuple[Product, float]], needed_qty: Quantity
+) -> tuple[Product, float, int, float | None]:
+    """Picks whichever matched product+pack-count combination minimises total cost for
+    the full amount needed (already aggregated across every recipe in the week that
+    calls for this ingredient) - not just whichever single pack happens to have the
+    lowest sticker price. A cheap small pack bought several times over can easily cost
+    more in total than a pricier-looking large pack bought once (e.g. needing 1kg of
+    rice: 2x 500g @ £1.20 = £2.40 vs 1x 1kg @ £1.80 for the same amount), so every
+    matched product is actually costed out for the real quantity needed first."""
+    best_product, best_price, best_packs, best_leftover, best_total = None, None, None, None, None
+    for product, price in priced:
+        pack_size = parse_product_size(product.size)
+        packs, leftover = packs_required(needed_qty, pack_size)
+        total_cost = packs * price
+        if best_total is None or total_cost < best_total:
+            best_product, best_price, best_packs, best_leftover, best_total = product, price, packs, leftover, total_cost
+    return best_product, best_price, best_packs, best_leftover
 
 
 def _price_plan_at_supermarket(
@@ -325,10 +420,7 @@ def _price_plan_at_supermarket(
         if not priced:
             unmatched.append(name_by_ingredient[ingredient_id])
             continue
-        product, price = min(priced, key=lambda p: p[1])
-
-        pack_size = parse_product_size(product.size)
-        packs, leftover = packs_required(needed_qty, pack_size)
+        product, price, packs, leftover = _cheapest_purchase_option(priced, needed_qty)
 
         shopping_list.append(
             ShoppingLineItem(
@@ -340,6 +432,8 @@ def _price_plan_at_supermarket(
                 leftover=leftover,
                 is_deal=product.is_good_deal,
                 is_store_cupboard=store_cupboard_by_ingredient[ingredient_id],
+                ingredient_id=ingredient_id,
+                product_id=product.id,
             )
         )
 
@@ -370,6 +464,7 @@ def generate_plan(
     excluded_cuisines: list[str] | None = None,
     excluded_dietary_flags: list[str] | None = None,
     dietary_requests: dict[str, int] | None = None,
+    british_meal_target: int | None = None,
 ) -> WeeklyPlan:
     """excluded_ingredients: substrings matched against ingredient names - e.g. ["lamb"]
     drops any recipe containing an ingredient with "lamb" in its name (allergies/dislikes).
@@ -393,12 +488,20 @@ def generate_plan(
     include_lunches: when set, also plans num_lunches (defaults to num_meals - one lunch
     per day, matching the dinner period) from recipes tagged "lunch", bought in the same
     shop. Both calorie targets are soft/approximate - see _WeekBuilder._score - never a
-    hard cutoff, so "specific" here means "aimed for", not guaranteed exactly."""
+    hard cutoff, so "specific" here means "aimed for", not guaranteed exactly.
+    british_meal_target: how many dinner slots to bias toward BRITISH_SOURCES (BBC Good
+    Food, Jamie Oliver, Olive Magazine) - same soft "reserve N, fall back if the pool is
+    thin" behaviour as cuisine_requests, and yields to it (cuisine_requests/dietary_requests
+    claim their slots first). Defaults to None, which auto-computes ~4.5/7 of num_meals
+    (rounded) - pass 0 to disable the bias entirely, or any other value to override it."""
     engine = create_engine(f"sqlite:///{DB_PATH}")
     dietary_filters = dietary_filters or {}
     excluded_ingredients = [e.lower() for e in (excluded_ingredients or [])]
     cuisine_requests = cuisine_requests or {}
     dietary_requests = dietary_requests or {}
+    effective_british_target = (
+        round(num_meals * DEFAULT_BRITISH_FRACTION) if british_meal_target is None else british_meal_target
+    )
     rng = random.Random(seed)
     if include_lunches:
         num_lunches = num_meals if num_lunches is None else num_lunches
@@ -469,7 +572,7 @@ def generate_plan(
 
             remaining_meals = num_meals
             for cuisine, count in cuisine_requests.items():
-                cuisine_pool = [r for r in dinner_candidates if _matches_cuisine(r, cuisine)]
+                cuisine_pool = [r for r in dinner_candidates if _matches_cuisine_request(r, cuisine)]
                 take = min(count, remaining_meals)
                 if cuisine_pool and take > 0:
                     builder.fill(cuisine_pool, take)
@@ -479,6 +582,16 @@ def generate_plan(
                 take = min(count, remaining_meals)
                 if flag_pool and take > 0:
                     builder.fill(flag_pool, take)
+                    remaining_meals -= take
+
+            # Explicit cuisine/dietary requests above get first claim on slots; the
+            # British-site bias only fills whatever's left, and only up to whatever the
+            # thin remaining pool actually supports.
+            if effective_british_target > 0:
+                british_pool = [r for r in dinner_candidates if r.source in BRITISH_SOURCES]
+                take = min(effective_british_target, remaining_meals)
+                if british_pool and take > 0:
+                    builder.fill(british_pool, take)
                     remaining_meals -= take
 
             builder.fill(dinner_candidates, remaining_meals)
@@ -538,9 +651,283 @@ def generate_plan(
         if best_plan is None:
             raise ValueError(
                 f"No supermarket could cover at least {MIN_INGREDIENT_COVERAGE:.0%} of this "
-                "plan's ingredients - try relaxing filters or scraping more product data."
+                "plan's ingredients - try relaxing filters, scraping more product data, or "
+                "using generate_shortlist()/build_plan_from_selection() to pick your own "
+                "recipes from a wider, buyability-annotated pool instead of one auto-picked set."
             )
         return best_plan
+
+
+# A fixed 50-candidate shortlist regardless of how many meals were actually asked for
+# gave a 3-meal request the same enormous pile of options as a 21-meal one - scales with
+# num_meals instead, at a fixed multiplier of how many meals will actually be chosen.
+SHORTLIST_SIZE_MULTIPLIER = 3
+
+
+def generate_shortlist(
+    family_size: int = 4,
+    num_meals: int = 7,
+    calories_per_person_per_meal: float = 650.0,
+    max_total_time: int | None = None,
+    dietary_filters: dict[str, bool] | None = None,
+    supermarkets: list[str] | None = None,
+    seed: int | None = None,
+    excluded_ingredients: list[str] | None = None,
+    cuisine_requests: dict[str, int] | None = None,
+    avoid_recent_days: int | None = 21,
+    protein_per_person_per_meal: float | None = None,
+    included_cuisines: list[str] | None = None,
+    excluded_cuisines: list[str] | None = None,
+    excluded_dietary_flags: list[str] | None = None,
+    dietary_requests: dict[str, int] | None = None,
+    british_meal_target: int | None = None,
+    shortlist_size: int | None = None,
+    previously_shown_ids: set[int] | None = None,
+) -> tuple[str, list[ShortlistItem]]:
+    """Oversamples a shortlist of candidate dinner recipes (default SHORTLIST_SIZE_
+    MULTIPLIER x num_meals) instead of locking in one fixed plan - lets a caller (the
+    UI) show the user a wider set of good options with a per-recipe buyability hint,
+    and hand-pick exactly num_meals of them via build_plan_from_selection(), instead of
+    risking generate_plan's hard "no supermarket could cover..." failure on a single,
+    entirely algorithm-picked set that happened to score badly on buyability everywhere.
+
+    previously_shown_ids: recipes already surfaced in an earlier shortlist this session
+    (whether or not the user picked them) - softly deprioritised (not excluded) so
+    clicking "Find meal options" again doesn't just keep resurfacing the same handful of
+    recipes, particularly likely at a smaller-catalogue supermarket where relatively few
+    recipes score well on buyability to begin with.
+
+    Returns (supermarket_slug, shortlist) - the supermarket with the broadest matchable-
+    ingredient coverage across every available one, since that's the likeliest to
+    support whatever the user ends up choosing. Pass that same slug to
+    build_plan_from_selection() so the final plan is priced consistently with the
+    buyable_fraction hints shown for each shortlisted recipe (a different supermarket
+    could pick a different "best" set, silently invalidating those hints).
+
+    Only dinners are shortlisted - lunches (if wanted) are still auto-filled by
+    build_plan_from_selection() the same way generate_plan always has, since hand-picking
+    both would roughly double the UI's selection burden for the secondary meal type.
+    """
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    dietary_filters = dietary_filters or {}
+    excluded_ingredients = [e.lower() for e in (excluded_ingredients or [])]
+    cuisine_requests = cuisine_requests or {}
+    dietary_requests = dietary_requests or {}
+    effective_british_target = (
+        round(num_meals * DEFAULT_BRITISH_FRACTION) if british_meal_target is None else british_meal_target
+    )
+    rng = random.Random(seed)
+    if shortlist_size is None:
+        shortlist_size = SHORTLIST_SIZE_MULTIPLIER * num_meals
+    pool_size = max(shortlist_size, num_meals)
+
+    with Session(engine) as session:
+        all_recipes = (
+            session.query(Recipe)
+            .options(selectinload(Recipe.ingredients).selectinload(RecipeIngredient.ingredient))
+            .all()
+        )
+        candidates = [
+            r for r in all_recipes
+            if _passes_filters(
+                r, max_total_time, dietary_filters, excluded_ingredients, avoid_recent_days,
+                included_cuisines, excluded_cuisines, excluded_dietary_flags,
+            )
+        ]
+        # Lunch-tagged recipes are excluded up front (see docstring) - the same
+        # exclusion generate_plan applies, so a recipe can't appear in the dinner
+        # shortlist and then also get silently auto-picked for a lunch slot later.
+        dinner_candidates = [r for r in candidates if not _is_lunch_candidate(r)]
+        if not dinner_candidates:
+            raise ValueError("No recipes match the given filters.")
+
+        available_supermarkets = session.query(Supermarket).all()
+        if supermarkets:
+            available_supermarkets = [s for s in available_supermarkets if s.slug in supermarkets]
+        if not available_supermarkets:
+            raise ValueError("No matching supermarkets with scraped product data.")
+
+        best_supermarket, best_matchable = None, set()
+        for supermarket in available_supermarkets:
+            matchable_ids = {
+                row[0]
+                for row in session.query(IngredientProductMatch.ingredient_id)
+                .join(Product)
+                .filter(
+                    Product.supermarket_id == supermarket.id,
+                    IngredientProductMatch.confidence >= MIN_MATCH_CONFIDENCE,
+                )
+                .distinct()
+            }
+            if best_supermarket is None or len(matchable_ids) > len(best_matchable):
+                best_supermarket, best_matchable = supermarket, matchable_ids
+
+        builder = _WeekBuilder(
+            calories_per_person_per_meal, rng, best_matchable, allow_repeats=False,
+            target_protein_g_per_meal=protein_per_person_per_meal,
+            recently_shown_ids=previously_shown_ids,
+        )
+
+        remaining = pool_size
+        for cuisine, count in cuisine_requests.items():
+            cuisine_pool = [r for r in dinner_candidates if _matches_cuisine_request(r, cuisine)]
+            # SHORTLIST_SIZE_MULTIPLIER x the requested count, same as the shortlist's
+            # overall size - a cuisine request should offer options to choose from too,
+            # not silently pre-pick the exact recipes for that slot on the user's behalf.
+            take = min(count * SHORTLIST_SIZE_MULTIPLIER, remaining)
+            if cuisine_pool and take > 0:
+                builder.fill(cuisine_pool, take)
+                remaining -= take
+        for flag, count in dietary_requests.items():
+            flag_pool = [r for r in dinner_candidates if getattr(r, flag, False)]
+            take = min(count, remaining)
+            if flag_pool and take > 0:
+                builder.fill(flag_pool, take)
+                remaining -= take
+        if effective_british_target > 0:
+            british_pool = [r for r in dinner_candidates if r.source in BRITISH_SOURCES]
+            take = min(effective_british_target, remaining)
+            if british_pool and take > 0:
+                builder.fill(british_pool, take)
+                remaining -= take
+        builder.fill(dinner_candidates, remaining)
+
+        shortlist = []
+        for recipe in builder.chosen:
+            ingredient_ids = {ri.ingredient_id for ri in recipe.ingredients}
+            fraction = len(ingredient_ids & best_matchable) / max(1, len(ingredient_ids))
+            shortlist.append(ShortlistItem(recipe=recipe, buyable_fraction=fraction))
+        shortlist.sort(key=lambda item: item.buyable_fraction, reverse=True)
+
+        return best_supermarket.slug, shortlist
+
+
+def build_plan_from_selection(
+    recipe_ids: list[int],
+    family_size: int,
+    supermarket_slug: str,
+    include_lunches: bool = False,
+    num_lunches: int | None = None,
+    lunch_calories_per_person_per_meal: float | None = None,
+    protein_per_person_per_meal: float | None = None,
+    avoid_recent_days: int | None = 21,
+    seed: int | None = None,
+) -> WeeklyPlan:
+    """Prices and finalises a plan from a user hand-picked list of dinner recipe ids
+    (typically chosen from generate_shortlist()'s output) at a specific supermarket -
+    the same pricing/coverage logic generate_plan uses internally, just applied to a
+    hand-picked selection instead of an algorithm-picked one.
+
+    Deliberately does not raise on low ingredient_coverage the way generate_plan does -
+    the whole point of the shortlist-and-pick flow is that the user already chose these
+    recipes with buyability hints in front of them, so a low-coverage result is
+    surfaced via the returned plan's ingredient_coverage/unmatched_ingredients for the
+    UI to show, not a hard failure.
+
+    Lunches, if requested, are still auto-filled the usual way (see generate_plan)
+    since the shortlist-and-pick flow only applies to dinners.
+    """
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    rng = random.Random(seed)
+
+    with Session(engine) as session:
+        supermarket = session.query(Supermarket).filter_by(slug=supermarket_slug).one_or_none()
+        if supermarket is None:
+            raise ValueError(f"Unknown supermarket: {supermarket_slug}")
+
+        recipes = (
+            session.query(Recipe)
+            .options(
+                selectinload(Recipe.ingredients).selectinload(RecipeIngredient.ingredient),
+                selectinload(Recipe.history),
+            )
+            .filter(Recipe.id.in_(recipe_ids))
+            .all()
+        )
+        recipes_by_id = {r.id: r for r in recipes}
+        missing = [i for i in recipe_ids if i not in recipes_by_id]
+        if missing:
+            raise ValueError(f"Unknown recipe id(s): {missing}")
+        dinner_recipes = [recipes_by_id[i] for i in recipe_ids]
+        if not dinner_recipes:
+            raise ValueError("No recipes selected.")
+
+        planned_meals = [PlannedMeal(r, "dinner") for r in dinner_recipes]
+        target_calories_per_serving = sum(r.calories for r in dinner_recipes) / len(dinner_recipes)
+        num_dinners = len(dinner_recipes)
+
+        num_lunches_picked = 0
+        lunch_target_per_serving = None
+        if include_lunches:
+            lunch_target_per_serving = (
+                target_calories_per_serving if lunch_calories_per_person_per_meal is None
+                else lunch_calories_per_person_per_meal
+            )
+            matchable_ingredient_ids = {
+                row[0]
+                for row in session.query(IngredientProductMatch.ingredient_id)
+                .join(Product)
+                .filter(
+                    Product.supermarket_id == supermarket.id,
+                    IngredientProductMatch.confidence >= MIN_MATCH_CONFIDENCE,
+                )
+                .distinct()
+            }
+            all_recipes = (
+                session.query(Recipe)
+                .options(
+                    selectinload(Recipe.ingredients).selectinload(RecipeIngredient.ingredient),
+                    selectinload(Recipe.history),
+                )
+                .all()
+            )
+            lunch_candidates = [
+                r for r in all_recipes
+                if r.id not in recipes_by_id and _is_lunch_candidate(r)
+                and _passes_filters(r, None, {}, avoid_recent_days=avoid_recent_days)
+            ]
+            if not lunch_candidates:
+                raise ValueError("No lunch-suitable recipes match the given filters.")
+            builder = _WeekBuilder(
+                lunch_target_per_serving, rng, matchable_ingredient_ids,
+                target_protein_g_per_meal=protein_per_person_per_meal,
+            )
+            builder.ingredient_pool.update(ri.ingredient.name for r in dinner_recipes for ri in r.ingredients)
+            builder.fill(lunch_candidates, num_lunches if num_lunches is not None else num_dinners)
+            num_lunches_picked = len(builder.chosen)
+            planned_meals += [PlannedMeal(r, "lunch") for r in builder.chosen]
+
+        meals_recipes = [pm.recipe for pm in planned_meals]
+        shopping_list, unmatched, total_cost = _price_plan_at_supermarket(
+            session, meals_recipes, family_size, supermarket
+        )
+        num_ingredients = len(shopping_list) + len(unmatched)
+        coverage = len(shopping_list) / num_ingredients if num_ingredients else 0.0
+
+        total_calories = sum(r.calories for r in meals_recipes) * family_size
+        total_protein_g = sum(r.protein_g or 0 for r in meals_recipes) * family_size
+        target_calories = target_calories_per_serving * family_size * num_dinners
+        if include_lunches:
+            target_calories += lunch_target_per_serving * family_size * num_lunches_picked
+
+        return WeeklyPlan(
+            supermarket=supermarket.name,
+            meals=planned_meals,
+            shopping_list=shopping_list,
+            unmatched_ingredients=unmatched,
+            total_cost=total_cost,
+            total_calories=total_calories,
+            target_calories=target_calories,
+            ingredient_coverage=coverage,
+            total_protein_g=total_protein_g,
+            target_protein_g=(
+                protein_per_person_per_meal * family_size * len(planned_meals)
+                if protein_per_person_per_meal else None
+            ),
+            calories_per_person_per_meal=target_calories_per_serving,
+            protein_per_person_per_meal=protein_per_person_per_meal,
+            lunch_calories_per_person_per_meal=lunch_target_per_serving,
+        )
 
 
 def replace_meal(

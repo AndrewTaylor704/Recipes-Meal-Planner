@@ -29,10 +29,13 @@ SEARCH_TERMS = [
     "crisps", "chocolate", "biscuits", "cake", "ice cream", "frozen peas",
     "frozen chips", "pizza", "burgers", "sausages", "bacon", "ham", "turkey", "tuna",
     "soup", "baked beans", "tinned tomatoes", "curry sauce", "stock cubes", "herbs",
-    "spices", "nuts", "dried fruit", "baby food", "nappies", "toilet roll",
-    "washing up liquid", "laundry detergent", "shampoo", "toothpaste", "deodorant",
-    "dog food", "cat food",
+    "spices", "nuts", "dried fruit",
 ]
+# Deliberately excluded: baby food, nappies, toilet roll, washing up liquid, laundry
+# detergent, shampoo, toothpaste, deodorant, dog food, cat food - none of these are
+# human food, and searching for them was how non-food items (e.g. a scented fabric
+# conditioner) ended up matched against recipe ingredients like "lime". See
+# mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS for the equivalent filter at load time.
 
 MAX_PAGES_PER_TERM = 5
 

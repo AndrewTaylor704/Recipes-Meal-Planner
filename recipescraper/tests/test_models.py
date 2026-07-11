@@ -3,6 +3,8 @@ from datetime import datetime, timedelta
 from mealplanner.models import (
     LOW_SALT_MAX_G_PER_SERVING,
     LOW_SATURATED_FAT_MAX_G_PER_SERVING,
+    Ingredient,
+    IngredientProductMatch,
     PriceObservation,
     Product,
 )
@@ -107,3 +109,55 @@ class TestLowSaturatedFat:
     def test_over_threshold_is_not_low_saturated_fat(self, make_recipe):
         recipe = make_recipe(saturates_g=LOW_SATURATED_FAT_MAX_G_PER_SERVING + 0.1)
         assert recipe.low_saturated_fat is False
+
+
+class TestForeignKeyCascadeOnDelete:
+    """Regression tests for a real data-corruption bug: a raw bulk Query.delete() (used
+    once to purge stale Aldi products after a site redesign) bypasses SQLAlchemy's own
+    ORM-level cascade="all, delete-orphan" handling entirely, since that only fires for
+    session.delete() on individual objects - it left ~19,000 orphaned
+    ingredient_product_match rows and ~9,000 orphaned price_observation rows pointing at
+    products that no longer existed. Fixed with ondelete="CASCADE" on the foreign keys
+    plus enabling SQLite's PRAGMA foreign_keys (off by default), so the database itself
+    enforces this regardless of which deletion path application code takes."""
+
+    def test_bulk_delete_of_product_cascades_to_price_observations(self, session, supermarket, make_product):
+        product = make_product(supermarket, price=1.99)
+        session.commit()
+
+        session.query(Product).filter_by(id=product.id).delete()
+        session.commit()
+
+        assert session.query(PriceObservation).count() == 0
+
+    def test_bulk_delete_of_product_cascades_to_ingredient_matches(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="test ingredient")
+        session.add(ingredient)
+        product = make_product(supermarket)
+        session.add(IngredientProductMatch(ingredient=ingredient, product=product, confidence=90))
+        session.commit()
+
+        session.query(Product).filter_by(id=product.id).delete()
+        session.commit()
+
+        assert session.query(IngredientProductMatch).count() == 0
+        # The ingredient itself is untouched - only its now-dangling match is gone.
+        assert session.query(Ingredient).filter_by(id=ingredient.id).one_or_none() is not None
+
+    def test_bulk_delete_by_supermarket_cascades_through_product_to_its_children(
+        self, session, supermarket, make_product
+    ):
+        # The exact scenario that caused the real bug: filtering by supermarket_id and
+        # bulk-deleting every one of that supermarket's products in one query.
+        ingredient = Ingredient(name="test ingredient")
+        session.add(ingredient)
+        product = make_product(supermarket, price=1.99)
+        session.add(IngredientProductMatch(ingredient=ingredient, product=product, confidence=90))
+        session.commit()
+
+        session.query(Product).filter_by(supermarket_id=supermarket.id).delete()
+        session.commit()
+
+        assert session.query(Product).count() == 0
+        assert session.query(PriceObservation).count() == 0
+        assert session.query(IngredientProductMatch).count() == 0

@@ -121,12 +121,15 @@ def clean_cuisine(value):
     return cleaned or None
 
 
-def extract_instructions(instructions):
-    """Flattens schema.org recipeInstructions into a single method string - handles a
-    plain string, a flat list of HowToStep dicts, and HowToSection dicts with nested
-    steps (all seen in the wild across different recipe-plugin implementations)."""
+def extract_instruction_steps(instructions):
+    """Returns schema.org recipeInstructions as an ordered list of individual step
+    strings - handles a plain string (treated as a single step), a flat list of HowToStep
+    dicts, and HowToSection dicts with nested steps (all seen in the wild across
+    different recipe-plugin implementations). Preserves step boundaries, unlike
+    extract_instructions() below, so a caller can render a real numbered list instead of
+    one run-on paragraph."""
     if isinstance(instructions, str):
-        return instructions
+        return [instructions] if instructions else []
 
     steps = []
 
@@ -146,7 +149,15 @@ def extract_instructions(instructions):
                 _walk(sub)
 
     _walk(instructions or [])
-    return " ".join(steps)
+    return steps
+
+
+def extract_instructions(instructions):
+    """Flattens schema.org recipeInstructions into a single method string - used for the
+    CSV/DB-stored `method` field, where a single flat text column is what's available.
+    Prefer extract_instruction_steps() for anything that can render a real step list
+    (e.g. the PDF export's live-fetched recipe cards)."""
+    return " ".join(extract_instruction_steps(instructions))
 
 
 def guess_courses(*texts) -> str:

@@ -6,9 +6,10 @@ from parsel import Selector
 
 from mealplanner.ingredient_parser import parse_ingredient
 
-from ._virtualized_grid import make_headless_driver
 from . import _jsonld_recipe as jld
 from . import _sitemap
+from ._selenium_pool import DriverPool, fetch
+from scrapy.utils.defer import deferred_to_future
 
 # Panlasang Pinoy - authentic Filipino recipes, running since 2007 with a 5M+ YouTube
 # following. Standard WordPress/Yoast sitemap index. Cuisine hardcoded "Filipino" - the
@@ -19,19 +20,27 @@ from . import _sitemap
 # fine through headless Selenium, which is what drives every request here.
 SITEMAP_URL = "https://panlasangpinoy.com/sitemap_index.xml"
 
+# How many headless Chrome instances fetch pages concurrently - see _selenium_pool.py.
+# Kept modest (not just "as many as CPU allows"): running all 4 of these WAF-protected
+# spiders at once (see run_full_refresh.py) multiplies this by 4, and a POOL_SIZE of 4
+# each (16 total Chrome instances) measurably starved system memory in practice - each
+# instance is a real browser process (~150-300MB, more with multiple renderer/GPU child
+# processes), not a lightweight thread.
+POOL_SIZE = 2
+
 
 class PanlasangPinoySpider(scrapy.Spider):
     name = "panlasangpinoy"
     allowed_domains = ["panlasangpinoy.com"]
     custom_settings = {
         "FEEDS": {"panlasangpinoy.csv": {"format": "csv", "overwrite": True}},
-        "CONCURRENT_REQUESTS": 4,
-        "DOWNLOAD_DELAY": 0.5,
+        "CONCURRENT_REQUESTS": POOL_SIZE,
+        "REACTOR_THREADPOOL_MAXSIZE": POOL_SIZE + 2,
     }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.driver = None
+        self.pool = DriverPool(POOL_SIZE)
 
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
@@ -40,17 +49,16 @@ class PanlasangPinoySpider(scrapy.Spider):
         return spider
 
     def spider_closed(self, spider):
-        if self.driver is not None:
-            self.driver.quit()
+        self.pool.quit_all()
 
     async def start(self):
         yield self._selenium_request(SITEMAP_URL, "sitemap")
 
-    def parse(self, response):
-        yield from self._handle(response.meta["url"], response.meta["kind"])
+    async def parse(self, response):
+        return await self._handle(response.meta["url"], response.meta["kind"])
 
-    def parse_error(self, failure):
-        yield from self._handle(failure.request.meta["url"], failure.request.meta["kind"])
+    async def parse_error(self, failure):
+        return await self._handle(failure.request.meta["url"], failure.request.meta["kind"])
 
     def _selenium_request(self, url, kind):
         return scrapy.Request(
@@ -60,22 +68,26 @@ class PanlasangPinoySpider(scrapy.Spider):
             dont_filter=True,
         )
 
-    def _handle(self, url, kind):
-        if self.driver is None:
-            self.driver = make_headless_driver()
-        self.driver.get(url)
-        html = self.driver.page_source
-        sel = Selector(text=html)
+    async def _handle(self, url, kind):
+        # Awaited rather than returned as a bare Deferred (Scrapy warns that's
+        # deprecated) - this is what lets several of these run concurrently: the
+        # blocking browser navigation happens on Twisted's thread pool
+        # (_selenium_pool.fetch), not the reactor thread. See vegrecipesofindia.py.
+        html = await deferred_to_future(fetch(self.pool, url))
+        return self._process_page(html, url, kind)
 
+    def _process_page(self, html, url, kind):
+        sel = Selector(text=html)
+        results = []
         if kind == "sitemap":
             locs = _sitemap.extract_locs(html)
             next_kind = "sitemap" if _sitemap.is_sitemap_index(html) else "recipe"
-            for loc in locs:
-                yield self._selenium_request(loc, next_kind)
+            results.extend(self._selenium_request(loc, next_kind) for loc in locs)
         else:
             item = self._build_item(sel, url)
             if item is not None:
-                yield item
+                results.append(item)
+        return results
 
     def _build_item(self, sel, url):
         recipe = jld.extract_recipe_jsonld(sel)

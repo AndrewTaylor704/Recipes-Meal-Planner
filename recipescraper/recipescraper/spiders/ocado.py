@@ -16,10 +16,9 @@ CATEGORIES = {
     "dietary-lifestyle-world-foods": "https://www.ocado.com/categories/dietary-lifestyle-world-foods/a25378f9-1b03-4d44-8bd0-5fbb8d891139?sortBy=favorite",
     "soft-drinks-tea-coffee": "https://www.ocado.com/categories/soft-drinks-tea-coffee/513db630-94bc-4ed0-9b62-fe038f108bb7?sortBy=favorite",
     "beer-wine-spirits": "https://www.ocado.com/categories/beer-wine-spirits/6e54f4dd-e9b2-4e0c-9bb9-34eaac450d8c?sortBy=favorite",
-    "baby-toddler": "https://www.ocado.com/categories/baby-toddler/01aa7e5e-081f-4103-82c0-7d881d648ed4?sortBy=favorite",
-    "home-care-cleaning": "https://www.ocado.com/categories/home-care-cleaning/6c5da1ea-f879-42f0-88a1-178377aa85cb?sortBy=favorite",
-    "pets": "https://www.ocado.com/categories/pets/be5be7ac-8540-40d0-bea8-f1dd85605b2d?sortBy=favorite",
 }
+# Deliberately excluded: baby-toddler, home-care-cleaning, pets - none of these are food.
+# See mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS for the equivalent filter at load time.
 
 BASE_URL = "https://www.ocado.com"
 

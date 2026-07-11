@@ -4,6 +4,7 @@ from mealplanner.planner import (
     MAX_MEAL_CALORIES,
     MIN_MEAL_CALORIES,
     _matches_cuisine,
+    _matches_cuisine_request,
     _passes_filters,
 )
 
@@ -219,3 +220,22 @@ class TestMatchesCuisine:
         # coarse "indian" keyword should still catch those.
         recipe = make_recipe(cuisine="North Indian")
         assert _matches_cuisine(recipe, "indian") is True
+
+
+class TestMatchesCuisineRequest:
+    def test_canonical_name_expands_to_regional_keywords(self, make_recipe):
+        # The whole point of the taxonomy: a recipe tagged with a bare regional name
+        # ("Punjabi") that never mentions "Indian" at all should still match when the
+        # user asks for the canonical "Indian" cuisine.
+        recipe = make_recipe(cuisine="Punjabi")
+        assert _matches_cuisine_request(recipe, "Indian") is True
+
+    def test_unrelated_canonical_name_does_not_match(self, make_recipe):
+        recipe = make_recipe(cuisine="Punjabi")
+        assert _matches_cuisine_request(recipe, "Thai") is False
+
+    def test_non_canonical_name_falls_back_to_literal_keyword(self, make_recipe):
+        # A free-form string that isn't in the taxonomy (e.g. from the CLI) should behave
+        # exactly like the old single-keyword _matches_cuisine.
+        recipe = make_recipe(cuisine="Fusion")
+        assert _matches_cuisine_request(recipe, "fusion") is True
