@@ -1,8 +1,12 @@
 import re
-import time
 
 from parsel import Selector
+from selenium.common.exceptions import TimeoutException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
+from mealplanner.etl import _is_non_food_category
 from ._selenium_base import SeleniumSpider
 
 # Same Akamai headless-Chrome block as Tesco (see tesco.py) - needs a real, visible
@@ -29,6 +33,18 @@ SEED_CATEGORIES = [
 # these are food, so a fabric-conditioner-scented-lime never has any business matching a
 # recipe's "lime" ingredient in the first place. See mealplanner.etl.NON_FOOD_CATEGORY_KEYWORDS
 # for the equivalent belt-and-suspenders filter at load time.
+
+
+def is_seeded_category(sub_path: str) -> bool:
+    """Whether a discovered subcategory path is worth following - NOT restricted to
+    descending from SEED_CATEGORIES (tried that first; wrong call, see waitrose.py's
+    equivalent for why - a curated hub cross-links to genuinely food-relevant sections
+    outside the original seeds too). Shares mealplanner.etl's own
+    NON_FOOD_CATEGORY_KEYWORDS denylist (the same list already used as the load-time
+    backstop) as the single source of truth for "is this non-food", applied here too
+    so the crawler never wastes time visiting those pages in the first place."""
+    return not _is_non_food_category(sub_path)
+
 
 MAX_DEPTH = 3
 _CATEGORY_LINK_RE = re.compile(r'href="(/gol-ui/groceries/[a-z0-9\-/]+/c:(\d+))"')
@@ -65,7 +81,17 @@ class SainsburysSpider(SeleniumSpider):
         category_name = path.split("/c:")[0].split("/")[-1]
 
         driver.get(f"https://www.sainsburys.co.uk/gol-ui/groceries/{path}")
-        time.sleep(4)
+        # Same reasoning as waitrose.py's equivalent change - a blind fixed sleep here
+        # was the single biggest cost across thousands of category pages in a full
+        # crawl, paid in full even when the grid rendered much faster. Not verified
+        # live yet (this session's crawl was already running when this was written) -
+        # double-check the first run after this change still captures full categories.
+        try:
+            WebDriverWait(driver, 8).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, 'article[data-testid^="product-tile-"]'))
+            )
+        except TimeoutException:
+            pass  # no products on this category page - nothing more to wait for
         html = driver.page_source
 
         sel = Selector(text=html)
@@ -101,8 +127,10 @@ class SainsburysSpider(SeleniumSpider):
             for match_path, category_id in _CATEGORY_LINK_RE.findall(html):
                 if category_id in self.seen_category_ids:
                     continue
-                self.seen_category_ids.add(category_id)
                 sub_path = match_path.removeprefix("/gol-ui/groceries/")
+                if not is_seeded_category(sub_path):
+                    continue
+                self.seen_category_ids.add(category_id)
                 yield self.selenium_request(
                     f"https://www.sainsburys.co.uk{match_path}",
                     meta={"path": sub_path, "depth_count": depth_count + 1},

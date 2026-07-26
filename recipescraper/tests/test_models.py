@@ -4,6 +4,7 @@ from mealplanner.models import (
     LOW_SALT_MAX_G_PER_SERVING,
     LOW_SATURATED_FAT_MAX_G_PER_SERVING,
     Ingredient,
+    IngredientProductAuditFlag,
     IngredientProductMatch,
     PriceObservation,
     Product,
@@ -161,3 +162,17 @@ class TestForeignKeyCascadeOnDelete:
         assert session.query(Product).count() == 0
         assert session.query(PriceObservation).count() == 0
         assert session.query(IngredientProductMatch).count() == 0
+
+    def test_bulk_delete_of_product_cascades_to_audit_flags(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="test ingredient")
+        session.add(ingredient)
+        product = make_product(supermarket)
+        session.add(IngredientProductAuditFlag(
+            ingredient=ingredient, product=product, reason_primary="a", reason_secondary="b",
+        ))
+        session.commit()
+
+        session.query(Product).filter_by(id=product.id).delete()
+        session.commit()
+
+        assert session.query(IngredientProductAuditFlag).count() == 0

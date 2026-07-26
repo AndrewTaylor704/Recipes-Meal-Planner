@@ -128,8 +128,8 @@ class TestGenerateShortlist:
     def test_default_shortlist_size_is_a_multiple_of_num_meals(self, db_path):
         # Regression test: a fixed 50-candidate shortlist regardless of num_meals gave a
         # 2-meal request the exact same enormous pile of options as a 21-meal one. With
-        # 8 available recipes and num_meals=2, the default (no shortlist_size passed)
-        # should cap at SHORTLIST_SIZE_MULTIPLIER x 2 = 6, not all 8.
+        # 10 available recipes and num_meals=2, the default (no shortlist_size passed)
+        # should cap at SHORTLIST_SIZE_MULTIPLIER x 2 = 8, not all 10.
         engine = create_engine(f"sqlite:///{db_path}")
         with Session(engine) as session:
             supermarket = Supermarket(slug="cheapmart", name="CheapMart")
@@ -146,7 +146,7 @@ class TestGenerateShortlist:
             session.flush()
             product.price_observations.append(PriceObservation(price=1.50))
             session.add(IngredientProductMatch(ingredient=ingredient, product=product, confidence=90))
-            for i in range(8):
+            for i in range(10):
                 recipe = Recipe(
                     title=f"Onion soup {i}", url=f"https://example.com/onion-soup-{i}",
                     calories=650, serves=4, courses="dinner|main-course",
@@ -156,16 +156,16 @@ class TestGenerateShortlist:
                 recipe.ingredients.append(RecipeIngredient(ingredient=ingredient, raw_text="onion", quantity=200, unit="g"))
             session.commit()
 
-        assert planner_module.SHORTLIST_SIZE_MULTIPLIER == 3
+        assert planner_module.SHORTLIST_SIZE_MULTIPLIER == 4
         _, shortlist = planner_module.generate_shortlist(family_size=4, num_meals=2, seed=1)
 
-        assert len(shortlist) == 6
+        assert len(shortlist) == 8
 
     def test_cuisine_request_offers_a_multiple_of_options_not_just_count(self, db_path):
         # Regression test: a cuisine_requests={"italian": 1} used to reserve *exactly*
         # 1 slot for Italian - pre-picking the recipe on the user's behalf rather than
         # giving them anything to choose from. With 5 Italian recipes available, a
-        # request for 1 should offer SHORTLIST_SIZE_MULTIPLIER x 1 = 3 options.
+        # request for 1 should offer SHORTLIST_SIZE_MULTIPLIER x 1 = 4 options.
         engine = create_engine(f"sqlite:///{db_path}")
         with Session(engine) as session:
             supermarket = Supermarket(slug="cheapmart", name="CheapMart")
@@ -196,7 +196,7 @@ class TestGenerateShortlist:
             family_size=4, num_meals=1, seed=1, cuisine_requests={"italian": 1},
         )
 
-        assert len(shortlist) == 3
+        assert len(shortlist) == 4
         assert all(item.recipe.cuisine == "italian" for item in shortlist)
 
     def test_no_matching_recipes_raises(self, db_path):
@@ -291,6 +291,114 @@ class TestBuildPlanFromSelection:
 
         assert sum(1 for pm in plan.meals if pm.meal_type == "dinner") == 1
         assert sum(1 for pm in plan.meals if pm.meal_type == "lunch") == 1
+
+
+def _seed_three_stores(db_path):
+    """Two ingredients, three supermarkets - storeb is cheaper than storea at equal
+    (full) coverage, and storec is far cheaper still but only stocks one of the two
+    ingredients, so a naive "pick the cheapest" rule would wrongly pick storec."""
+    engine = create_engine(f"sqlite:///{db_path}")
+    with Session(engine) as session:
+        storea = Supermarket(slug="storea", name="Store A")
+        storeb = Supermarket(slug="storeb", name="Store B")
+        storec = Supermarket(slug="storec", name="Store C")
+        session.add_all([storea, storeb, storec])
+        session.flush()
+
+        ingredients = {name: Ingredient(name=name) for name in ["chicken breast", "onion"]}
+        session.add_all(ingredients.values())
+        session.flush()
+
+        recipe = Recipe(
+            title="Chicken and onion", url="https://example.com/chicken-and-onion",
+            calories=650, serves=4, courses="dinner|main-course",
+        )
+        session.add(recipe)
+        session.flush()
+        for name in ["chicken breast", "onion"]:
+            recipe.ingredients.append(
+                RecipeIngredient(ingredient=ingredients[name], raw_text=name, quantity=200, unit="g")
+            )
+        session.flush()
+
+        for name in ["chicken breast", "onion"]:
+            product = Product(
+                supermarket_id=storea.id, external_id=f"storea-{name}",
+                name=f"Store A {name.title()} 500g", url="https://example.com/p", size="500g",
+            )
+            session.add(product)
+            session.flush()
+            product.price_observations.append(PriceObservation(price=2.00))
+            session.add(IngredientProductMatch(ingredient=ingredients[name], product=product, confidence=90))
+
+        for name in ["chicken breast", "onion"]:
+            product = Product(
+                supermarket_id=storeb.id, external_id=f"storeb-{name}",
+                name=f"Store B {name.title()} 500g", url="https://example.com/p", size="500g",
+            )
+            session.add(product)
+            session.flush()
+            product.price_observations.append(PriceObservation(price=1.00))
+            session.add(IngredientProductMatch(ingredient=ingredients[name], product=product, confidence=90))
+
+        product = Product(
+            supermarket_id=storec.id, external_id="storec-chicken-breast",
+            name="Store C Chicken Breast 500g", url="https://example.com/p", size="500g",
+        )
+        session.add(product)
+        session.flush()
+        product.price_observations.append(PriceObservation(price=0.10))
+        session.add(IngredientProductMatch(ingredient=ingredients["chicken breast"], product=product, confidence=90))
+
+        session.commit()
+        return recipe.id
+
+
+class TestBuildPlanAtBestValueSupermarket:
+    def test_picks_cheaper_store_among_equal_coverage(self, db_path):
+        recipe_id = _seed_three_stores(db_path)
+
+        plan, comparison = planner_module.build_plan_at_best_value_supermarket(
+            [recipe_id], family_size=4, supermarket_slugs=["storea", "storeb", "storec"],
+        )
+
+        assert plan.supermarket == "Store B"
+        assert plan.ingredient_coverage == 1.0
+
+    def test_does_not_pick_a_cheaper_but_much_lower_coverage_store(self, db_path):
+        # Store C is far cheaper but only covers half the ingredients - "best value"
+        # shouldn't mean "cheapest regardless of what's actually in the trolley".
+        recipe_id = _seed_three_stores(db_path)
+
+        plan, comparison = planner_module.build_plan_at_best_value_supermarket(
+            [recipe_id], family_size=4, supermarket_slugs=["storea", "storeb", "storec"],
+        )
+
+        assert plan.supermarket != "Store C"
+
+    def test_comparison_lists_every_candidate_cheapest_first(self, db_path):
+        recipe_id = _seed_three_stores(db_path)
+
+        _, comparison = planner_module.build_plan_at_best_value_supermarket(
+            [recipe_id], family_size=4, supermarket_slugs=["storea", "storeb", "storec"],
+        )
+
+        assert [row["name"] for row in comparison] == ["Store C", "Store B", "Store A"]
+        assert [row["is_winner"] for row in comparison] == [False, True, False]
+
+    def test_unknown_supermarket_raises(self, db_path):
+        recipe_id = _seed_three_stores(db_path)
+        with pytest.raises(ValueError, match="Unknown supermarket"):
+            planner_module.build_plan_at_best_value_supermarket(
+                [recipe_id], family_size=4, supermarket_slugs=["storea", "nonexistent"],
+            )
+
+    def test_no_supermarkets_raises(self, db_path):
+        recipe_id = _seed_three_stores(db_path)
+        with pytest.raises(ValueError, match="No supermarkets given"):
+            planner_module.build_plan_at_best_value_supermarket(
+                [recipe_id], family_size=4, supermarket_slugs=[],
+            )
 
 
 class TestGeneratePlan:

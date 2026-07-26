@@ -1,3 +1,5 @@
+from scrapy.http import HtmlResponse
+
 from recipescraper.spiders import _jsonld_recipe as jld
 
 
@@ -16,6 +18,14 @@ class TestDurationToMinutes:
 
     def test_malformed_returns_none(self):
         assert jld.duration_to_minutes("not a duration") is None
+
+    def test_hhmmss_clock_format(self):
+        # harighotra.co.uk publishes prepTime/cookTime as "HH:MM:SS" instead of ISO8601.
+        assert jld.duration_to_minutes("00:30:00") == 30
+        assert jld.duration_to_minutes("01:15:00") == 75
+
+    def test_hhmmss_malformed_returns_none(self):
+        assert jld.duration_to_minutes("00:30") is None
 
 
 class TestNutritionNumber:
@@ -143,6 +153,46 @@ class TestExtractInstructionSteps:
 
     def test_empty_string_returns_empty_list(self):
         assert jld.extract_instruction_steps("") == []
+
+    def test_outer_howtostep_wrapping_itemlistelement_flattens(self):
+        # harighotra.co.uk wraps its whole method in a single outer HowToStep (not a
+        # HowToSection) that has no "text" of its own, just an itemListElement of the
+        # real steps - the wrapper's own @type shouldn't matter, only whether it carries
+        # itemListElement.
+        instructions = [{
+            "@type": "HowToStep", "name": "method",
+            "itemListElement": [
+                {"@type": "HowToStep", "position": 1, "text": "Soak the chickpeas."},
+                {"@type": "HowToStep", "position": 2, "text": "Drain and simmer."},
+            ],
+        }]
+        assert jld.extract_instruction_steps(instructions) == ["Soak the chickpeas.", "Drain and simmer."]
+
+
+class TestExtractRecipeJsonld:
+    def _response(self, ld_json_body):
+        html = f'<html><head><script type="application/ld+json">{ld_json_body}</script></head></html>'
+        return HtmlResponse(url="https://example.com/recipe", body=html, encoding="utf-8")
+
+    def test_bare_recipe_type_string(self):
+        recipe = self._response('{"@type": "Recipe", "name": "Test"}')
+        assert jld.extract_recipe_jsonld(recipe) == {"@type": "Recipe", "name": "Test"}
+
+    def test_type_as_list_containing_recipe(self):
+        # greatbritishchefs.com publishes a combined Article+Recipe object:
+        # "@type": ["Article", "Recipe"].
+        recipe = self._response('{"@type": ["Article", "Recipe"], "name": "Test"}')
+        assert recipe is not None
+        result = jld.extract_recipe_jsonld(recipe)
+        assert result["name"] == "Test"
+
+    def test_type_as_list_without_recipe_returns_none(self):
+        recipe = self._response('{"@type": ["Article", "WebPage"], "name": "Test"}')
+        assert jld.extract_recipe_jsonld(recipe) is None
+
+    def test_no_ld_json_returns_none(self):
+        response = HtmlResponse(url="https://example.com/recipe", body="<html></html>", encoding="utf-8")
+        assert jld.extract_recipe_jsonld(response) is None
 
 
 class TestDietFlagsFromSuitableForDiet:

@@ -6,6 +6,8 @@ recipescraper/.recipe_cache/
 recipescraper/.usda_cache/
 recipescraper/user_preferences.json
 recipescraper/streamlit_plan.pdf
+recipescraper/scheduled_report_config.json
+recipescraper/scheduled_plans/
 
 # Created by https://www.toptal.com/developers/gitignore/api/python
 # Edit at https://www.toptal.com/developers/gitignore?templates=python

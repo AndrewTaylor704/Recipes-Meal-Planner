@@ -16,6 +16,8 @@ from fpdf import FPDF
 from mealplanner.models import Recipe
 from mealplanner.planner import WeeklyPlan
 from mealplanner.recipe_enrichment import RecipeEnrichment, enrich_recipes
+from mealplanner.shopping_categories import AISLE_ORDER
+from mealplanner.units import format_quantity
 
 _MARGIN = 15
 _WINDOWS_ARIAL = Path(r"C:\Windows\Fonts\arial.ttf")
@@ -95,13 +97,29 @@ def export_plan_to_pdf(plan: WeeklyPlan, family_size: int, path: str) -> str:
             return
         pdf.set_font(pdf.font_name, "B", 12)
         pdf.cell(0, 8, title, new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font(pdf.font_name, "", 11)
-        for item in sorted(items, key=lambda i: i.product_name.lower()):
-            pdf.cell(6, 7, "[ ]")
-            label = f"{item.packs} x {item.product_name}"
-            price = f"£{item.line_cost:.2f}"
-            pdf.cell(140, 7, label)
-            pdf.cell(0, 7, price, new_x="LMARGIN", new_y="NEXT")
+
+        items_by_aisle: dict[str, list] = {}
+        for item in items:
+            items_by_aisle.setdefault(item.aisle, []).append(item)
+
+        for aisle in AISLE_ORDER:
+            aisle_items = items_by_aisle.get(aisle)
+            if not aisle_items:
+                continue
+            pdf.set_font(pdf.font_name, "B", 10)
+            pdf.set_text_color(90, 90, 90)
+            pdf.cell(0, 6, aisle, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_text_color(0, 0, 0)
+            pdf.set_font(pdf.font_name, "", 10)
+            for item in sorted(aisle_items, key=lambda i: i.ingredient_name.lower()):
+                needed = format_quantity(item.needed_amount, item.needed_dimension)
+                to_buy = f"{item.packs}x {item.product_name}"
+                price = f"£{item.line_cost:.2f}"
+                pdf.cell(6, 6, "[ ]")
+                pdf.cell(24, 6, needed)
+                pdf.cell(120, 6, to_buy)
+                pdf.cell(0, 6, price, new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(1)
         pdf.ln(2)
 
     _list_section("Fresh / this plan's meals", fresh_items)
@@ -146,6 +164,13 @@ def export_plan_to_pdf(plan: WeeklyPlan, family_size: int, path: str) -> str:
             meta_bits.append(recipe.difficulty.title())
         pdf.cell(0, 6, "  |  ".join(meta_bits), new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
+
+        if recipe.url:
+            pdf.set_font(pdf.font_name, "", 9)
+            pdf.set_text_color(60, 90, 160)
+            pdf.cell(0, 6, recipe.url, new_x="LMARGIN", new_y="NEXT", link=recipe.url)
+            pdf.set_text_color(0, 0, 0)
+
         pdf.ln(3)
 
         pdf.set_font(pdf.font_name, "B", 12)

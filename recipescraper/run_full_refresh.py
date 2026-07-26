@@ -47,14 +47,31 @@ PARALLEL_SPIDERS = [
     "omnivorescookbook", "rasamalaysia", "giverecipe", "spanishsabores",
     "koreanbapsang", "vickypham", "panlasangpinoy", "mygreekdish",
     "sudachirecipes", "themediterraneandish", "isabeleats",
+    "harighotra", "dantoombs", "greatbritishchefs",
     "aldi", "morrisons", "ocado",
 ]
 
-# tesco, sainsburys, asda, and waitrose all need a real, visible Chrome window and drive
-# simulated mouse/keyboard input to get past Akamai/Cloudflare bot detection - running
-# several at once would have them fighting over window focus and input events, so these
-# stay strictly sequential.
-SEQUENTIAL_SPIDERS = ["sainsburys", "tesco", "asda", "waitrose"]
+# tesco, sainsburys, asda, and waitrose all need a real, visible Chrome window to get
+# past Akamai/Cloudflare bot detection. tesco and asda drive real OS-level synthesized
+# mouse/keyboard input (see their spider files), so two such windows open at once would
+# fight over focus and misdirect each other's clicks/keystrokes - these two stay strictly
+# sequential.
+SEQUENTIAL_SPIDERS = ["tesco", "asda", "iceland"]
+
+# sainsburys and waitrose, by contrast, are driven entirely via
+# driver.execute_script() (JS-only - no real OS-level input synthesis), so two of their
+# windows open side by side don't compete for focus the way tesco/asda's do. Running
+# them concurrently instead of sequentially roughly halves this pair's wall-clock time.
+# Capped at 2 workers deliberately - this is intentionally scoped to just this pair
+# rather than merged into MAX_PARALLEL's headless group, since it's still a real visible-
+# Chrome window and untested beyond this pair.
+PARALLEL_VISIBLE_SPIDERS = ["sainsburys", "waitrose"]
+PARALLEL_VISIBLE_MAX = 2
+
+# Iceland is Akamai-protected the same way (needs a real, visible Chrome window - see
+# iceland.py), but its per-department pagination hasn't been run alongside another
+# visible-Chrome spider yet, so it stays sequential rather than being added to
+# PARALLEL_VISIBLE_SPIDERS until that's verified safe too.
 
 # At most this many spider subprocesses (mostly headless Chrome instances) running at
 # once during the parallel phase - unbounded concurrency here would spike memory/CPU and
@@ -95,6 +112,21 @@ def main() -> int:
             else:
                 print(f"  {spider}: done")
 
+    print(f"Running {', '.join(PARALLEL_VISIBLE_SPIDERS)} concurrently (visible Chrome, JS-only automation) ...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL_VISIBLE_MAX) as pool:
+        future_to_spider = {
+            pool.submit(run, [PYTHON, "-m", "scrapy", "crawl", spider], log_path): spider
+            for spider in PARALLEL_VISIBLE_SPIDERS
+        }
+        for future in concurrent.futures.as_completed(future_to_spider):
+            spider = future_to_spider[future]
+            code = future.result()
+            if code != 0:
+                print(f"  {spider}: FAILED (exit {code}) - see log")
+                failures.append(spider)
+            else:
+                print(f"  {spider}: done")
+
     for spider in SEQUENTIAL_SPIDERS:
         print(f"Running spider: {spider} ...")
         code = run([PYTHON, "-m", "scrapy", "crawl", spider], log_path)
@@ -109,6 +141,19 @@ def main() -> int:
     if code != 0:
         print(f"  ETL FAILED (exit {code}) - see log")
         failures.append("etl")
+    else:
+        print("  done")
+
+    # Optional: skips cleanly (exit 0, nothing changed) if Ollama isn't running - see
+    # mealplanner.llm_audit.triage_stratified_sample's own docstring. A stratified
+    # 1,500-pair sample keeps this to ~15-20 minutes rather than the several hours a
+    # full sweep takes, so it fits into a routine refresh instead of only being run
+    # manually when someone remembers to.
+    print("Auditing ingredient-product matches ...")
+    code = run([PYTHON, "-m", "mealplanner.llm_audit", "--auto-triage", "--stratified", "1500"], log_path)
+    if code != 0:
+        print(f"  AUDIT FAILED (exit {code}) - see log")
+        failures.append("llm_audit")
     else:
         print("  done")
 

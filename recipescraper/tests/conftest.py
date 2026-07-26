@@ -71,7 +71,7 @@ def make_recipe(session):
 def make_product(session):
     counter = {"n": 0}
 
-    def _make(supermarket, name="Test Product", price=1.99, size=None, external_id=None):
+    def _make(supermarket, name="Test Product", price=1.99, size=None, external_id=None, category=None):
         counter["n"] += 1
         product = Product(
             supermarket_id=supermarket.id,
@@ -79,6 +79,7 @@ def make_product(session):
             name=name,
             url=f"https://example.com/products/{counter['n']}",
             size=size,
+            category=category,
         )
         session.add(product)
         session.flush()

@@ -297,3 +297,34 @@ class IngredientProductCorrection(Base):
     ingredient: Mapped["Ingredient"] = relationship(foreign_keys=[ingredient_id])
     product: Mapped["Product"] = relationship()
     suggested_ingredient: Mapped["Ingredient | None"] = relationship(foreign_keys=[suggested_ingredient_id])
+
+
+class IngredientProductAuditFlag(Base):
+    """Historical/legacy: rows here represent a (ingredient, product) match the
+    automated LLM triage (see mealplanner.llm_audit.triage_stratified_sample) once
+    couldn't confidently resolve on its own - the fast primary model (qwen2.5:14b) said
+    the match was wrong, but the slower confirm model (qwen2.5:32b) disagreed. Per
+    explicit user instruction, after manually reviewing a number of these the confirm
+    model's reversal was found almost always right, so triage_stratified_sample no
+    longer creates new rows here - a split verdict is now trusted and the match kept
+    outright (except the one known flavoured-yogurt exception, auto-corrected instead,
+    see _is_flavoured_yogurt_mismatch). This table/model and the Streamlit review queue
+    UI are kept only so any pre-existing rows remain visible/resolvable; see
+    mealplanner.llm_audit.resolve_outstanding_flags for the one-off cleanup that
+    applies the new policy to whatever was still outstanding when it changed.
+
+    A double-NO (both models agree it's wrong) doesn't get a row here at all - that's
+    auto-corrected immediately via mealplanner.corrections.record_correction instead."""
+
+    __tablename__ = "ingredient_product_audit_flag"
+    __table_args__ = (UniqueConstraint("ingredient_id", "product_id", name="uq_audit_flag_ingredient_product"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ingredient_id: Mapped[int] = mapped_column(ForeignKey("ingredient.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("product.id", ondelete="CASCADE"), index=True)
+    reason_primary: Mapped[str] = mapped_column(String(500))
+    reason_secondary: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+    ingredient: Mapped["Ingredient"] = relationship()
+    product: Mapped["Product"] = relationship()

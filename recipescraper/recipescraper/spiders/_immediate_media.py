@@ -8,6 +8,8 @@ CSS index-selectors, which is why both spiders parse it the same way.
 import json
 import re
 
+from mealplanner.ingredient_parser import clean_name
+
 
 def extract_recipe_json(response):
     raw = response.css('script#__NEXT_DATA__::text').get()
@@ -62,7 +64,13 @@ def extract_ingredients(response):
             continue
         ingredients.append({
             'quantity_text': (quantity or '').strip(),
-            'name': name.strip(),
+            # Unlike jamieoliver.py/archanaskitchen.py (which parse a single combined
+            # line via parse_ingredient), this site's own markup already separates
+            # quantity from name - but never cleans the name field itself, so "large
+            # sage"/"handful coriander"/"medium onions" survived unstripped. clean_name
+            # applies the same leading size-word/quantity-phrase and trailing prep-
+            # word/clause stripping parse_ingredient uses, just on a standalone name.
+            'name': clean_name(name.strip()),
             'note': (note or '').strip(),
         })
     return ingredients

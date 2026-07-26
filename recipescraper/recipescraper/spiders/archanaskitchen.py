@@ -1,4 +1,5 @@
 import json
+import re
 
 import scrapy
 
@@ -14,6 +15,23 @@ from . import _sitemap
 # of trying every URL. Structured recipe data is schema.org Recipe JSON-LD - see
 # _jsonld_recipe.py.
 SITEMAP_URL = "https://www.archanaskitchen.com/sitemap.xml"
+
+# Archana's Kitchen publishes some recipes with Hindi-language JSON-LD (its own
+# recipeIngredient/name fields contain Devanagari script, not a scraping/DOM-selection
+# mistake on our end) - verified live: ~35-40% of this source's otherwise-unmatched
+# ingredients were pure Hindi text, since no UK supermarket product name is ever
+# written in Devanagari, these can never match anything and are better skipped
+# entirely at scrape time. Written as a general "looks non-Latin-script" check rather
+# than hardcoded to Devanagari specifically, in case another source hits this too.
+_NON_LATIN_SCRIPT_RE = re.compile(r"[^\x00-\x7F]")
+
+
+def _looks_non_english(text: str) -> bool:
+    letters = [c for c in text if c.isalpha()]
+    if len(letters) < 10:
+        return False
+    non_latin = len(_NON_LATIN_SCRIPT_RE.findall("".join(letters)))
+    return non_latin / len(letters) > 0.3
 
 
 class ArchanasKitchenSpider(scrapy.Spider):
@@ -39,8 +57,14 @@ class ArchanasKitchenSpider(scrapy.Spider):
             self.logger.warning("No Recipe JSON-LD found for %s, skipping", response.url)
             return
 
+        raw_ingredient_lines = recipe.get("recipeIngredient", [])
+        sample_text = f"{recipe.get('name') or ''} {' '.join(raw_ingredient_lines)}"
+        if _looks_non_english(sample_text):
+            self.logger.warning("Non-English (likely Hindi) recipe data for %s, skipping", response.url)
+            return
+
         nutrition = recipe.get("nutrition") or {}
-        ingredients = [self.parse_ingredient_line(line) for line in recipe.get("recipeIngredient", [])]
+        ingredients = [self.parse_ingredient_line(line) for line in raw_ingredient_lines]
         method = jld.extract_instructions(recipe.get("recipeInstructions"))
         category = recipe.get("recipeCategory")
         category_text = " ".join(category) if isinstance(category, list) else (category or "")

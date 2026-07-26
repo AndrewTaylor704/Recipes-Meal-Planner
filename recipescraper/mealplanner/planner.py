@@ -20,6 +20,7 @@ from mealplanner.cuisines import expand_cuisine_keywords
 from mealplanner.etl import DB_PATH
 from mealplanner.meal_balance import classify_balance
 from mealplanner.models import IngredientProductMatch, MealHistory, Product, Recipe, RecipeIngredient, Supermarket
+from mealplanner.shopping_categories import classify_aisle
 from mealplanner.units import Quantity, packs_required, parse_ingredient_quantity, parse_product_size
 
 # Rendered as UI checkboxes / CLI flags generically (see streamlit_app.py and main()
@@ -59,6 +60,12 @@ class ShoppingLineItem:
     line_cost: float
     leftover: float | None  # amount left over after the week's recipes use what they need;
                              # None means dimension mismatch, waste unknown
+    needed_amount: float = 0.0  # the raw aggregated amount actually needed across every
+                                 # recipe this week, before rounding up to whole packs -
+                                 # what the UI/PDF's "total needed" column shows, distinct
+                                 # from packs*pack_size (what's actually bought)
+    needed_dimension: str = "count"  # "g", "ml", or "count" - see mealplanner.units.Quantity
+    aisle: str = "Store Cupboard"  # see mealplanner.shopping_categories.classify_aisle
     is_deal: bool = False  # current price is >=10% below this product's historical average
     is_store_cupboard: bool = False  # a staple (oil, salt, spices) typically already on
                                       # hand, vs. bought fresh for this week's meals
@@ -381,7 +388,7 @@ def _price_plan_at_supermarket(
     for recipe in meals:
         scale = family_size / recipe.serves
         for ri in recipe.ingredients:
-            qty = parse_ingredient_quantity(ri.quantity, ri.unit)
+            qty = parse_ingredient_quantity(ri.quantity, ri.unit, ri.ingredient.name)
             key = (ri.ingredient_id, qty.dimension)
             needed[key] = needed.get(key, 0.0) + qty.amount * scale
             name_by_ingredient[ri.ingredient_id] = ri.ingredient.name
@@ -430,6 +437,9 @@ def _price_plan_at_supermarket(
                 unit_price=price,
                 line_cost=round(packs * price, 2),
                 leftover=leftover,
+                needed_amount=needed_amount,
+                needed_dimension=dimension,
+                aisle=classify_aisle(name_by_ingredient[ingredient_id], product.category),
                 is_deal=product.is_good_deal,
                 is_store_cupboard=store_cupboard_by_ingredient[ingredient_id],
                 ingredient_id=ingredient_id,
@@ -661,7 +671,7 @@ def generate_plan(
 # A fixed 50-candidate shortlist regardless of how many meals were actually asked for
 # gave a 3-meal request the same enormous pile of options as a 21-meal one - scales with
 # num_meals instead, at a fixed multiplier of how many meals will actually be chosen.
-SHORTLIST_SIZE_MULTIPLIER = 3
+SHORTLIST_SIZE_MULTIPLIER = 4
 
 
 def generate_shortlist(
@@ -928,6 +938,172 @@ def build_plan_from_selection(
             protein_per_person_per_meal=protein_per_person_per_meal,
             lunch_calories_per_person_per_meal=lunch_target_per_serving,
         )
+
+
+def build_plan_at_best_value_supermarket(
+    recipe_ids: list[int],
+    family_size: int,
+    supermarket_slugs: list[str],
+    include_lunches: bool = False,
+    num_lunches: int | None = None,
+    lunch_calories_per_person_per_meal: float | None = None,
+    protein_per_person_per_meal: float | None = None,
+    avoid_recent_days: int | None = 21,
+    seed: int | None = None,
+    coverage_tolerance: float = 0.05,
+) -> tuple[WeeklyPlan, list[dict]]:
+    """Prices the same hand-picked meal selection at every one of the user's chosen
+    supermarkets and picks the best value, rather than assuming the single broadest-
+    coverage store (generate_shortlist's pick, used to build the shortlist the user
+    chose these meals from) is also the cheapest one to actually shop at - a store
+    with slightly narrower coverage can still be the better overall choice if it's
+    meaningfully cheaper for everything it does stock.
+
+    "Best value" = cheapest total cost among stores within `coverage_tolerance` of the
+    best coverage achieved by any candidate (rather than pure cheapest) - a supermarket
+    that's a couple of pounds cheaper but leaves half the ingredients unmatched isn't
+    actually the better choice, since the user still has to source those elsewhere.
+
+    Lunches (if requested) are picked once, up front, from the union of ingredients
+    matchable at ANY candidate supermarket, then priced consistently at each candidate
+    store afterwards - picking lunches independently per store would let different
+    stores end up with different, non-comparable meal sets, making the price
+    comparison meaningless.
+
+    Returns (winning_plan, comparison) where comparison is every candidate store's
+    {slug, name, coverage, total_cost, is_winner}, cheapest first, so a UI can show
+    the trade-off instead of silently picking one store.
+    """
+    if not supermarket_slugs:
+        raise ValueError("No supermarkets given.")
+    engine = create_engine(f"sqlite:///{DB_PATH}")
+    rng = random.Random(seed)
+
+    with Session(engine) as session:
+        supermarkets = session.query(Supermarket).filter(Supermarket.slug.in_(supermarket_slugs)).all()
+        missing_slugs = set(supermarket_slugs) - {s.slug for s in supermarkets}
+        if missing_slugs:
+            raise ValueError(f"Unknown supermarket(s): {sorted(missing_slugs)}")
+
+        recipes = (
+            session.query(Recipe)
+            .options(
+                selectinload(Recipe.ingredients).selectinload(RecipeIngredient.ingredient),
+                selectinload(Recipe.history),
+            )
+            .filter(Recipe.id.in_(recipe_ids))
+            .all()
+        )
+        recipes_by_id = {r.id: r for r in recipes}
+        missing = [i for i in recipe_ids if i not in recipes_by_id]
+        if missing:
+            raise ValueError(f"Unknown recipe id(s): {missing}")
+        dinner_recipes = [recipes_by_id[i] for i in recipe_ids]
+        if not dinner_recipes:
+            raise ValueError("No recipes selected.")
+
+        planned_meals = [PlannedMeal(r, "dinner") for r in dinner_recipes]
+        target_calories_per_serving = sum(r.calories for r in dinner_recipes) / len(dinner_recipes)
+        num_dinners = len(dinner_recipes)
+
+        num_lunches_picked = 0
+        lunch_target_per_serving = None
+        if include_lunches:
+            lunch_target_per_serving = (
+                target_calories_per_serving if lunch_calories_per_person_per_meal is None
+                else lunch_calories_per_person_per_meal
+            )
+            supermarket_ids = [s.id for s in supermarkets]
+            matchable_ingredient_ids = {
+                row[0]
+                for row in session.query(IngredientProductMatch.ingredient_id)
+                .join(Product)
+                .filter(
+                    Product.supermarket_id.in_(supermarket_ids),
+                    IngredientProductMatch.confidence >= MIN_MATCH_CONFIDENCE,
+                )
+                .distinct()
+            }
+            all_recipes = (
+                session.query(Recipe)
+                .options(
+                    selectinload(Recipe.ingredients).selectinload(RecipeIngredient.ingredient),
+                    selectinload(Recipe.history),
+                )
+                .all()
+            )
+            lunch_candidates = [
+                r for r in all_recipes
+                if r.id not in recipes_by_id and _is_lunch_candidate(r)
+                and _passes_filters(r, None, {}, avoid_recent_days=avoid_recent_days)
+            ]
+            if not lunch_candidates:
+                raise ValueError("No lunch-suitable recipes match the given filters.")
+            builder = _WeekBuilder(
+                lunch_target_per_serving, rng, matchable_ingredient_ids,
+                target_protein_g_per_meal=protein_per_person_per_meal,
+            )
+            builder.ingredient_pool.update(ri.ingredient.name for r in dinner_recipes for ri in r.ingredients)
+            builder.fill(lunch_candidates, num_lunches if num_lunches is not None else num_dinners)
+            num_lunches_picked = len(builder.chosen)
+            planned_meals += [PlannedMeal(r, "lunch") for r in builder.chosen]
+
+        meals_recipes = [pm.recipe for pm in planned_meals]
+        total_calories = sum(r.calories for r in meals_recipes) * family_size
+        total_protein_g = sum(r.protein_g or 0 for r in meals_recipes) * family_size
+        target_calories = target_calories_per_serving * family_size * num_dinners
+        if include_lunches:
+            target_calories += lunch_target_per_serving * family_size * num_lunches_picked
+
+        plans_by_slug: dict[str, WeeklyPlan] = {}
+        for supermarket in supermarkets:
+            shopping_list, unmatched, total_cost = _price_plan_at_supermarket(
+                session, meals_recipes, family_size, supermarket
+            )
+            num_ingredients = len(shopping_list) + len(unmatched)
+            coverage = len(shopping_list) / num_ingredients if num_ingredients else 0.0
+            plans_by_slug[supermarket.slug] = WeeklyPlan(
+                supermarket=supermarket.name,
+                meals=planned_meals,
+                shopping_list=shopping_list,
+                unmatched_ingredients=unmatched,
+                total_cost=total_cost,
+                total_calories=total_calories,
+                target_calories=target_calories,
+                ingredient_coverage=coverage,
+                total_protein_g=total_protein_g,
+                target_protein_g=(
+                    protein_per_person_per_meal * family_size * len(planned_meals)
+                    if protein_per_person_per_meal else None
+                ),
+                calories_per_person_per_meal=target_calories_per_serving,
+                protein_per_person_per_meal=protein_per_person_per_meal,
+                lunch_calories_per_person_per_meal=lunch_target_per_serving,
+            )
+
+    best_coverage = max(p.ingredient_coverage for p in plans_by_slug.values())
+    qualifying = [
+        (slug, p) for slug, p in plans_by_slug.items()
+        if p.ingredient_coverage >= best_coverage - coverage_tolerance
+    ]
+    winner_slug, winner_plan = min(
+        qualifying, key=lambda kv: (kv[1].total_cost, -kv[1].ingredient_coverage, kv[1].supermarket)
+    )
+
+    comparison = sorted(
+        (
+            {
+                "slug": slug,
+                "name": p.supermarket,
+                "coverage": p.ingredient_coverage,
+                "total_cost": p.total_cost,
+                "is_winner": slug == winner_slug,
+            }
+            for slug, p in plans_by_slug.items()
+        ),
+        key=lambda row: row["total_cost"],
+    )
+    return winner_plan, comparison
 
 
 def replace_meal(

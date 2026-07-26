@@ -10,16 +10,17 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from mealplanner.corrections import record_correction
 from mealplanner.cuisines import cuisine_options_by_region
 from mealplanner.etl import DB_PATH, reload_database
-from mealplanner.models import Base, Recipe, Supermarket
+from mealplanner.models import Base, IngredientProductAuditFlag, Recipe, Supermarket
 from mealplanner.pdf_export import export_plan_to_pdf
 from mealplanner.planner import (
     DEFAULT_BRITISH_FRACTION,
     DIETARY_FLAGS,
+    build_plan_at_best_value_supermarket,
     build_plan_from_selection,
     generate_shortlist,
     mark_plan_cooked,
@@ -27,7 +28,38 @@ from mealplanner.planner import (
 )
 from mealplanner.preferences import load_preferences, save_preferences
 from mealplanner.rescrape_control import rescrape_status, start_rescrape
+from mealplanner.scheduled_plans import load_scheduled_plan, save_scheduled_plan
+from mealplanner.shopping_categories import AISLE_ORDER
 from mealplanner.substitutes import find_substitute
+from mealplanner.units import format_quantity
+
+
+def render_shopping_list_by_aisle(items) -> None:
+    """Groups a shopping list by aisle (see mealplanner.shopping_categories) so it's
+    usable while actually walking around a store, and shows the three columns that
+    matter for checking the maths at a glance: how much a recipe needs in total,
+    what's actually being bought to cover that, and what it costs - rather than a
+    flat, price-sorted list that hides whether the quantity itself makes sense."""
+    items_by_aisle: dict[str, list] = {}
+    for item in items:
+        items_by_aisle.setdefault(item.aisle, []).append(item)
+
+    for aisle in AISLE_ORDER:
+        aisle_items = items_by_aisle.get(aisle)
+        if not aisle_items:
+            continue
+        st.markdown(f"**{aisle}**")
+        rows = [
+            {
+                "Ingredient": item.ingredient_name,
+                "Total needed": format_quantity(item.needed_amount, item.needed_dimension),
+                "To buy": f"{item.packs}x {item.product_name}",
+                "Price": f"£{item.line_cost:.2f}",
+                "Deal?": "🏷️" if item.is_deal else "",
+            }
+            for item in sorted(aisle_items, key=lambda i: i.ingredient_name.lower())
+        ]
+        st.dataframe(rows, width="stretch", hide_index=True)
 
 st.set_page_config(page_title="Meal Planner", page_icon="🍲", layout="wide")
 
@@ -78,21 +110,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# Recipes are all dinner-focused (one meal/day), so a planning period maps straight to a
-# number of meals - "1 week" needs 7 dinners, "3 days" needs 3. Custom falls back to
-# letting the user pick an exact meal count directly, for anything the presets don't cover.
-PERIOD_PRESETS = {
-    "3 days": 3,
-    "5 days": 5,
-    "1 week": 7,
-    "10 days": 10,
-    "2 weeks": 14,
-    "3 weeks": 21,
-    "4 weeks": 28,
-    "Custom": None,
-}
-
-
 @st.cache_resource
 def get_engine():
     engine = create_engine(f"sqlite:///{DB_PATH}")
@@ -110,6 +127,38 @@ def set_recipe_flag(recipe_id: int, field: str, value: bool) -> None:
 def report_wrong_match(ingredient_id: int, product_id: int, suggested_ingredient_name: str) -> None:
     with Session(get_engine()) as session:
         record_correction(session, ingredient_id, product_id, suggested_ingredient_name or None)
+
+
+def pending_audit_flags() -> list[dict]:
+    """Matches the automated triage stage (mealplanner.llm_audit.triage_stratified_sample,
+    run as part of every full refresh) couldn't confidently resolve on its own - see
+    IngredientProductAuditFlag's docstring for why these need a human's call."""
+    with Session(get_engine()) as session:
+        rows = (
+            session.query(IngredientProductAuditFlag)
+            .options(
+                joinedload(IngredientProductAuditFlag.ingredient),
+                joinedload(IngredientProductAuditFlag.product),
+            )
+            .order_by(IngredientProductAuditFlag.created_at)
+            .all()
+        )
+        return [
+            {
+                "id": row.id, "ingredient_name": row.ingredient.name, "product_name": row.product.name,
+                "ingredient_id": row.ingredient_id, "product_id": row.product_id,
+                "reason_primary": row.reason_primary, "reason_secondary": row.reason_secondary,
+            }
+            for row in rows
+        ]
+
+
+def resolve_audit_flag(flag_id: int, remove_match: bool, ingredient_id: int, product_id: int) -> None:
+    with Session(get_engine()) as session:
+        if remove_match:
+            record_correction(session, ingredient_id, product_id)
+        session.query(IngredientProductAuditFlag).filter_by(id=flag_id).delete()
+        session.commit()
 
 
 def available_supermarkets() -> list[tuple[str, str]]:
@@ -180,6 +229,36 @@ def swap_meal(
 
 MEAL_TYPE_LABELS = {"dinner": "Dinner", "lunch": "Lunch"}
 
+# Display labels for DIETARY_FLAGS (mealplanner.planner) - same underlying Recipe
+# attributes the sidebar's filter checkboxes read, just shown per-meal on the plan/
+# shortlist output too so a flag that was never filtered on (or one the recipe happens
+# to satisfy incidentally) is still visible at a glance.
+DIETARY_FLAG_LABELS = {
+    "vegetarian": "Vegetarian", "vegan": "Vegan", "healthy": "Healthy",
+    "high_protein": "High protein", "low_calorie": "Low calorie", "low_fat": "Low fat",
+    "freezable": "Freezable", "low_sugar": "Low sugar", "gluten_free": "Gluten-free",
+    "dairy_free": "Dairy-free", "egg_free": "Egg-free", "keto": "Keto", "low_carb": "Low carb",
+    "high_fibre": "High fibre", "low_salt": "Low salt", "nut_free": "Nut-free",
+    "low_saturated_fat": "Low saturated fat",
+}
+
+
+def active_dietary_flag_labels(recipe) -> list[str]:
+    return [label for flag, label in DIETARY_FLAG_LABELS.items() if getattr(recipe, flag, False)]
+
+
+def dietary_flag_badges_html(recipe) -> str:
+    active = active_dietary_flag_labels(recipe)
+    if not active:
+        return ""
+    pills = "".join(
+        f'<span style="display:inline-block; background:#F1E7DA; color:#C1652F; '
+        f'border:1px solid #C1652F; border-radius:999px; padding:1px 9px; '
+        f'font-size:0.75rem; margin:2px 4px 0 0;">{label}</span>'
+        for label in active
+    )
+    return f'<div style="margin-top:4px;">{pills}</div>'
+
 # Every sidebar preference persisted between sessions (see mealplanner.preferences) is
 # read into st.session_state before its widget is created (only when the key isn't
 # already set - i.e. only on the very first run of a fresh session, never overriding a
@@ -192,11 +271,6 @@ def _restore(key: str, default):
     st.session_state.setdefault(key, _prefs.get(key, default))
 
 
-def _restore_choice(key: str, options, default):
-    saved = _prefs.get(key, default)
-    st.session_state.setdefault(key, saved if saved in options else default)
-
-
 def _restore_multi(key: str, options) -> None:
     if key not in st.session_state:
         saved = _prefs.get(key, [])
@@ -204,6 +278,65 @@ def _restore_multi(key: str, options) -> None:
 
 
 st.title("🍲 Meal Planner")
+
+# A "Reject & get alternative" link from a scheduled_report.py email lands here with
+# ?scheduled_plan=<id>[&reject_meal=<index>] - completely separate from the normal
+# sidebar-driven flow below (st.session_state.plan etc.), since this is a fresh
+# session that's never seen this plan before. Reconstructs the live WeeklyPlan from
+# the persisted ScheduledPlanState via the same build_plan_from_selection/
+# replace_meal functions the interactive UI uses, rather than any new selection logic.
+_query_params = st.query_params
+if "scheduled_plan" in _query_params:
+    _plan_id = _query_params["scheduled_plan"]
+    _state = load_scheduled_plan(_plan_id)
+    if _state is None:
+        st.error("This scheduled plan link has expired or no longer exists.")
+        st.stop()
+
+    _current_plan = build_plan_from_selection(
+        _state.recipe_ids, family_size=_state.family_size, supermarket_slug=_state.supermarket_slug,
+        avoid_recent_days=_state.avoid_recent_days,
+    )
+
+    _reject_meal = _query_params.get("reject_meal")
+    if _reject_meal is not None:
+        _meal_index = int(_reject_meal)
+        _current_plan = replace_meal(
+            _current_plan, _meal_index, _state.family_size,
+            dietary_filters=_state.dietary_filters, excluded_ingredients=_state.excluded_ingredients,
+            avoid_recent_days=_state.avoid_recent_days,
+        )
+        _state.recipe_ids = [pm.recipe.id for pm in _current_plan.meals if pm.meal_type == "dinner"]
+        save_scheduled_plan(_state)
+        st.success("Swapped that meal for an alternative below.")
+
+    st.subheader(f"📧 Scheduled plan: {_current_plan.supermarket}")
+    _cols = st.columns(3)
+    _cols[0].metric("Total cost", f"£{_current_plan.total_cost:.2f}")
+    _cols[1].metric("Calories (combined)", f"{_current_plan.total_calories:.0f} / ~{_current_plan.target_calories:.0f}")
+    _cols[2].metric("Ingredient coverage", f"{_current_plan.ingredient_coverage:.0%}")
+
+    st.markdown("### 🍽️ Meals")
+    for _i, _pm in enumerate(_current_plan.meals):
+        _recipe = _pm.recipe
+        with st.container(border=True):
+            _mcols = st.columns([5, 1.4])
+            _cuisine_bit = f" · {_recipe.cuisine}" if _recipe.cuisine else ""
+            _mcols[0].markdown(
+                f"**{MEAL_TYPE_LABELS[_pm.meal_type]}: {_recipe.title}**  \n"
+                f"{_recipe.calories:.0f} kcal/serving · {_recipe.difficulty or 'n/a'}{_cuisine_bit}"
+                + dietary_flag_badges_html(_recipe),
+                unsafe_allow_html=True,
+            )
+            if _pm.meal_type == "dinner" and _mcols[1].button("Reject & get alternative", key=f"sched_reject_{_i}"):
+                st.query_params["reject_meal"] = str(_i)
+                st.rerun()
+
+    st.markdown("### 🛒 Shopping list")
+    render_shopping_list_by_aisle(_current_plan.shopping_list)
+    if _current_plan.unmatched_ingredients:
+        st.warning("Couldn't find a product match for: " + ", ".join(_current_plan.unmatched_ingredients))
+    st.stop()
 
 with st.expander("📡 Data & scraping"):
     status = rescrape_status()
@@ -216,9 +349,17 @@ with st.expander("📡 Data & scraping"):
         )
         if st.button("Refresh status"):
             st.rerun()
+        # detail_log_path (a specific spider's actual Scrapy output - pages/items
+        # crawled) is far more informative than log_path (this process's own handful
+        # of "Running N spiders..."/"spider: done" lines) - shown first/expanded for
+        # that reason. See rescrape_control._find_detail_log_path.
+        detail_log_path = status.get("detail_log_path")
+        if detail_log_path and Path(detail_log_path).exists():
+            with st.expander("Progress log (current spider)", expanded=True):
+                st.code(Path(detail_log_path).read_text(encoding="utf-8", errors="replace")[-4000:])
         log_path = Path(status["log_path"])
         if log_path.exists():
-            with st.expander("Progress log"):
+            with st.expander("Progress log (spider start/finish summary)"):
                 st.code(log_path.read_text(encoding="utf-8", errors="replace")[-4000:])
     else:
         col1, col2 = st.columns(2)
@@ -246,20 +387,55 @@ with st.expander("📡 Data & scraping"):
             "for a while."
         )
 
+_pending_flags = pending_audit_flags()
+with st.expander(f"🔍 Match quality review ({len(_pending_flags)} pending)"):
+    if not _pending_flags:
+        st.caption(
+            "Nothing pending. Every full refresh runs an automated audit that auto-corrects "
+            "matches two different local LLMs agree are wrong, and puts anything they disagree "
+            "on here for a human call."
+        )
+    else:
+        flag_labels = [
+            f'{flag["product_name"]}  →  matched to "{flag["ingredient_name"]}"' for flag in _pending_flags
+        ]
+        chosen_flag_index = st.selectbox(
+            "Which flagged match do you want to resolve?",
+            options=range(len(_pending_flags)),
+            format_func=lambda i: flag_labels[i],
+            index=None,
+            placeholder="Choose an item...",
+            key="audit_flag_select",
+        )
+        if chosen_flag_index is not None:
+            chosen_flag = _pending_flags[chosen_flag_index]
+            st.caption(f"**Model A** (flagged it wrong): {chosen_flag['reason_primary']}")
+            st.caption(f"**Model B** (thinks it's fine): {chosen_flag['reason_secondary']}")
+            col1, col2 = st.columns(2)
+            with col1:
+                if st.button("Remove match", key="audit_flag_remove_button"):
+                    resolve_audit_flag(
+                        chosen_flag["id"], remove_match=True,
+                        ingredient_id=chosen_flag["ingredient_id"], product_id=chosen_flag["product_id"],
+                    )
+                    st.rerun()
+            with col2:
+                if st.button("Keep it", key="audit_flag_keep_button"):
+                    resolve_audit_flag(
+                        chosen_flag["id"], remove_match=False,
+                        ingredient_id=chosen_flag["ingredient_id"], product_id=chosen_flag["product_id"],
+                    )
+                    st.rerun()
+
 with st.sidebar:
     st.header("⚙️ Preferences")
     _restore("family_size", 4)
     family_size = st.number_input("Family size", 1, 12, key="family_size")
 
-    period_options = list(PERIOD_PRESETS.keys())
-    _restore_choice("period_label", period_options, "1 week")
-    period_label = st.selectbox("Planning period", options=period_options, key="period_label")
-    if PERIOD_PRESETS[period_label] is None:
-        _restore("num_meals_custom", 7)
-        num_meals = st.number_input("Number of meals", 1, 60, key="num_meals_custom")
-    else:
-        num_meals = PERIOD_PRESETS[period_label]
-        st.caption(f"{num_meals} meals (one dinner/day)")
+    # Recipes are all dinner-focused (one meal/day), so the planning period maps
+    # straight to a number of meals - a week needs 7 dinners, 3 days needs 3.
+    _restore("planning_days", 7)
+    num_meals = st.number_input("Planning period (days)", 1, 60, key="planning_days")
 
     _restore("calories", 650)
     calories = st.number_input("Calories per person per dinner", 200, 2000, step=50, key="calories")
@@ -368,7 +544,7 @@ with st.sidebar:
     find_options_clicked = st.button("Find meal options", type="primary", width="stretch")
 
     _PERSISTED_KEYS = [
-        "family_size", "period_label", "num_meals_custom", "calories", "include_lunches",
+        "family_size", "planning_days", "calories", "include_lunches",
         "lunch_calories", "protein_target", "max_time", "avoid_recent_days",
         "exclude_dietary_flags", "exclude_text", "cuisine_req_select", "dietary_req_select",
         "include_cuisines", "exclude_cuisines", "chosen_supermarkets", "seed",
@@ -408,6 +584,7 @@ if find_options_clicked:
         st.session_state.shortlist_supermarket = slug
         st.session_state.shortlist = shortlist
         st.session_state.plan = None
+        st.session_state.plan_comparison = None
 
 plan = st.session_state.get("plan")
 shortlist = st.session_state.get("shortlist")
@@ -432,14 +609,17 @@ elif plan is None:
         "Recipe": [item.recipe.title for item in shortlist],
         "Cuisine": [item.recipe.cuisine or "" for item in shortlist],
         "Calories": [round(item.recipe.calories) for item in shortlist],
+        "Dietary": [", ".join(active_dietary_flag_labels(item.recipe)) for item in shortlist],
         "Buyable": [round(item.buyable_fraction * 100) for item in shortlist],
+        "Source": [item.recipe.url for item in shortlist],
     })
     edited_shortlist = st.data_editor(
         shortlist_rows, hide_index=True, width="stretch", key="shortlist_editor",
-        disabled=["Recipe", "Cuisine", "Calories", "Buyable"],
+        disabled=["Recipe", "Cuisine", "Calories", "Dietary", "Buyable", "Source"],
         column_config={
             "Select": st.column_config.CheckboxColumn(),
             "Buyable": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%"),
+            "Source": st.column_config.LinkColumn(display_text="View"),
         },
     )
     selected_positions = edited_shortlist.index[edited_shortlist["Select"]].tolist()
@@ -450,17 +630,38 @@ elif plan is None:
             st.error("Select at least one recipe first.")
         else:
             selected_ids = [shortlist[i].recipe.id for i in selected_positions]
+            # More than one candidate supermarket - price the same selection at each
+            # and pick the best value (see build_plan_at_best_value_supermarket), not
+            # just the single broadest-coverage store the shortlist itself was built
+            # against. With exactly one candidate there's nothing to compare, so skip
+            # straight to the simpler single-store path.
+            candidate_slugs = chosen_supermarkets or list(supermarket_names.keys())
             try:
-                st.session_state.plan = build_plan_from_selection(
-                    selected_ids,
-                    family_size=family_size,
-                    supermarket_slug=st.session_state.shortlist_supermarket,
-                    include_lunches=include_lunches,
-                    lunch_calories_per_person_per_meal=lunch_calories,
-                    protein_per_person_per_meal=protein_target or None,
-                    avoid_recent_days=avoid_recent_days or None,
-                    seed=seed or None,
-                )
+                if len(candidate_slugs) > 1:
+                    plan, comparison = build_plan_at_best_value_supermarket(
+                        selected_ids,
+                        family_size=family_size,
+                        supermarket_slugs=candidate_slugs,
+                        include_lunches=include_lunches,
+                        lunch_calories_per_person_per_meal=lunch_calories,
+                        protein_per_person_per_meal=protein_target or None,
+                        avoid_recent_days=avoid_recent_days or None,
+                        seed=seed or None,
+                    )
+                    st.session_state.plan = plan
+                    st.session_state.plan_comparison = comparison
+                else:
+                    st.session_state.plan = build_plan_from_selection(
+                        selected_ids,
+                        family_size=family_size,
+                        supermarket_slug=st.session_state.shortlist_supermarket,
+                        include_lunches=include_lunches,
+                        lunch_calories_per_person_per_meal=lunch_calories,
+                        protein_per_person_per_meal=protein_target or None,
+                        avoid_recent_days=avoid_recent_days or None,
+                        seed=seed or None,
+                    )
+                    st.session_state.plan_comparison = None
             except ValueError as exc:
                 st.error(str(exc))
             else:
@@ -477,12 +678,42 @@ else:
     if plan.target_protein_g:
         cols[3].metric("Protein", f"{plan.total_protein_g:.0f}g / {plan.target_protein_g:.0f}g")
 
+    comparison = st.session_state.get("plan_comparison")
+    # The actual store this plan is priced at - plan_comparison's winning slug when the
+    # plan came from a multi-store comparison (best-value could differ from
+    # shortlist_supermarket), else shortlist_supermarket.
+    current_slug = next(
+        (row["slug"] for row in (comparison or []) if row["is_winner"]),
+        st.session_state.shortlist_supermarket,
+    )
+    if comparison:
+        with st.expander(f"💷 Compared {len(comparison)} supermarkets for this selection", expanded=False):
+            st.caption(
+                "Priced the same meals at every supermarket you selected and picked the cheapest one that "
+                "still covers about as much of the shopping list as the best option available - not just "
+                "whichever store happened to have the broadest ingredient match."
+            )
+            comparison_rows = pd.DataFrame({
+                "Supermarket": [row["name"] for row in comparison],
+                "Total cost": [row["total_cost"] for row in comparison],
+                "Coverage": [round(row["coverage"] * 100) for row in comparison],
+                "Picked": ["✅" if row["is_winner"] else "" for row in comparison],
+            })
+            st.dataframe(
+                comparison_rows, hide_index=True, width="stretch",
+                column_config={
+                    "Total cost": st.column_config.NumberColumn(format="£%.2f"),
+                    "Coverage": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%.0f%%"),
+                },
+            )
+
     button_cols = st.columns([1, 1, 3])
     if button_cols[0].button("Mark these meals as planned"):
         mark_plan_cooked(plan, family_size)
         st.success("Recorded - these won't be suggested again for a while.")
     if st.session_state.get("shortlist") is not None and button_cols[1].button("Choose different meals"):
         st.session_state.plan = None
+        st.session_state.plan_comparison = None
         st.rerun()
 
     st.markdown("### 🍽️ Meals")
@@ -497,8 +728,11 @@ else:
                 if recipe.history else ""
             )
             cal_est_bit = " (est.)" if recipe.nutrition_estimated else ""
+            source_link_bit = f" · [source]({recipe.url})" if recipe.url else ""
             cols[0].markdown(
-                f"**{meal_type_bit}: {recipe.title}**  \n{recipe.calories:.0f} kcal/serving{cal_est_bit} · {recipe.difficulty or 'n/a'}{cuisine_bit}{history_bit}"
+                f"**{meal_type_bit}: {recipe.title}**  \n{recipe.calories:.0f} kcal/serving{cal_est_bit} · {recipe.difficulty or 'n/a'}{cuisine_bit}{history_bit}{source_link_bit}"
+                + dietary_flag_badges_html(recipe),
+                unsafe_allow_html=True,
             )
 
             fav_key = f"fav_{recipe.id}_{i}"
@@ -522,6 +756,7 @@ else:
                     plan, i, family_size, dietary_filters, exclude_text, max_time, avoid_recent_days,
                     include_cuisines, exclude_cuisines, exclude_dietary_flags,
                 )
+                st.session_state.plan_comparison = None
                 st.rerun()
 
             if cols[3].button("Never again", key=f"dislike_{recipe.id}_{i}"):
@@ -530,6 +765,7 @@ else:
                     plan, i, family_size, dietary_filters, exclude_text, max_time, avoid_recent_days,
                     include_cuisines, exclude_cuisines, exclude_dietary_flags,
                 )
+                st.session_state.plan_comparison = None
                 st.rerun()
 
             with st.expander("Ingredients & method"):
@@ -542,37 +778,28 @@ else:
                         st.write(f"- {ri.raw_text}")
                 st.write(recipe.method or "_(no method recorded)_")
 
-    def _rows(items):
-        return [
-            {
-                "Item": item.product_name,
-                "Qty": item.packs,
-                "Cost": f"£{item.line_cost:.2f}",
-                "For": item.ingredient_name,
-                "Deal?": "cheaper than usual" if item.is_deal else "",
-            }
-            for item in sorted(items, key=lambda i: -i.line_cost)
-        ]
-
     fresh_items = [i for i in plan.shopping_list if not i.is_store_cupboard]
     staple_items = [i for i in plan.shopping_list if i.is_store_cupboard]
 
     st.markdown("### 🛒 Shopping list")
-    st.markdown(f"**Fresh / this plan's meals** ({len(fresh_items)} items)")
-    st.dataframe(_rows(fresh_items), width="stretch", hide_index=True)
+    st.caption("Grouped by aisle so it's easy to work through in one pass around the shop.")
+    st.markdown(f"#### Fresh / this plan's meals ({len(fresh_items)} items)")
+    render_shopping_list_by_aisle(fresh_items)
 
     if staple_items:
-        st.markdown(f"**Store cupboard staples** ({len(staple_items)} items) — you may already have these")
-        st.dataframe(_rows(staple_items), width="stretch", hide_index=True)
+        st.markdown(f"#### Store cupboard staples ({len(staple_items)} items) — you may already have these")
+        render_shopping_list_by_aisle(staple_items)
 
     if plan.unmatched_ingredients:
         st.warning("Couldn't find a product match for these ingredients:")
-        for name in plan.unmatched_ingredients:
-            substitute = find_substitute(name)
-            if substitute:
-                st.markdown(f"- **{name}** — try instead: {substitute}")
-            else:
-                st.markdown(f"- **{name}**")
+        with Session(get_engine()) as sub_session:
+            supermarket = sub_session.query(Supermarket).filter_by(slug=current_slug).one()
+            for name in plan.unmatched_ingredients:
+                substitute = find_substitute(name, session=sub_session, supermarket_id=supermarket.id)
+                if substitute:
+                    st.markdown(f"- **{name}** — try instead: {substitute}")
+                else:
+                    st.markdown(f"- **{name}**")
 
     with st.expander("🚩 Report a wrong match"):
         st.caption(
@@ -604,14 +831,14 @@ else:
                 )
                 if st.button("Submit correction", key="flag_submit_button"):
                     report_wrong_match(flagged_item.ingredient_id, flagged_item.product_id, suggestion)
-                    # Re-price the same meals at the same supermarket so the fix shows
-                    # up on this shopping list right away, not just on the next
-                    # "Find meal options" regenerate.
+                    # Re-price the same meals at the same supermarket (current_slug,
+                    # resolved above) so the fix shows up on this shopping list right
+                    # away, not just on the next "Find meal options" regenerate.
                     dinner_ids = [pm.recipe.id for pm in plan.meals if pm.meal_type == "dinner"]
                     st.session_state.plan = build_plan_from_selection(
                         dinner_ids,
                         family_size=family_size,
-                        supermarket_slug=st.session_state.shortlist_supermarket,
+                        supermarket_slug=current_slug,
                         include_lunches=include_lunches,
                         lunch_calories_per_person_per_meal=lunch_calories,
                         protein_per_person_per_meal=protein_target or None,

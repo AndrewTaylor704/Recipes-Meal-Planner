@@ -3,6 +3,7 @@ import math
 from mealplanner.etl import (
     _ensure_columns_exist,
     _is_non_food_category,
+    _is_non_food_product_name,
     _singularize,
     _words,
     build_ingredient_product_matches,
@@ -13,7 +14,15 @@ from mealplanner.etl import (
     purge_non_food_products,
     reclassify_store_cupboard,
 )
-from mealplanner.models import Ingredient, IngredientProductCorrection, Product, Recipe, Supermarket
+from mealplanner.models import (
+    Ingredient,
+    IngredientProductCorrection,
+    IngredientProductMatch,
+    MealHistory,
+    Product,
+    Recipe,
+    Supermarket,
+)
 
 
 class TestParseTimeToMinutes:
@@ -168,6 +177,75 @@ class TestWords:
     def test_singularization_is_applied(self):
         assert _words("chopped tomatoes") == {"chopped", "tomato"}
 
+    def test_naming_variant_synonyms_normalize_to_the_uk_supermarket_spelling(self):
+        # Regression test from the no-match investigation: these are the same food
+        # under a different regional name/spelling, not stocked under their own name
+        # by any UK supermarket.
+        assert _words("brinjal curry") == {"aubergine", "curry"}
+        assert _words("eggplant parmesan") == {"aubergine", "parmesan"}
+        assert _words("fresh cilantro") == {"fresh", "coriander"}
+        assert _words("arugula salad") == {"rocket", "salad"}
+        assert _words("garbanzo beans") == {"chickpea", "bean"}
+        assert _words("tub of houmous") == {"tub", "hummus"}
+        assert _words("confectioners sugar") == {"icing", "sugar"}
+        assert _words("sooji halwa") == {"semolina", "halwa"}
+        assert _words("jowar roti") == {"sorghum", "roti"}
+        assert _words("urad dal") == {"urid", "dal"}
+        assert _words("moong beans") == {"mung", "bean"}
+        assert _words("asafetida powder") == {"asafoetida", "ground"}
+        assert _words("asaofetida powder") == {"asafoetida", "ground"}
+
+    def test_multi_word_synonym_expands_into_separately_matchable_words(self):
+        # Regression test: "besan" -> "gram flour" is a one-word-to-TWO-word mapping
+        # - _normalize_word used to return a bare string, so this produced one token
+        # with an embedded space ("gram flour") that could never equal either "gram"
+        # or "flour" in a product's own tokenized word list.
+        assert _words("besan") == {"gram", "flour"}
+        assert _words("besan flour") == {"gram", "flour"}
+
+    def test_us_only_brand_names_stripped_as_noise(self):
+        # Found live: a US/non-UK-only brand name prefixing an otherwise perfectly
+        # generic, matchable ingredient - stripping the brand reveals the real food.
+        assert _words("Reynolds Wrap® heavy duty foil") == {"heavy", "duty", "foil"}
+        assert _words("Jet-Puffed marshmallows") == {"marshmallow"}
+        assert _words("Becel® original margarine") == {"original", "margarine"}
+        assert _words("Simply Nature fresh organic whole chicken") == {
+            "fresh", "organic", "whole", "chicken",
+        }
+        assert _words("Pete and Gerry's organic eggs") == {"organic", "egg"}
+        assert _words("Lady's Choice chicken sandwich spread") == {"chicken", "sandwich", "spread"}
+
+    def test_brand_names_are_stripped_even_when_genuinely_uk_stocked(self):
+        # Any equivalent product is a fine substitute for meal planning - brand is
+        # never a signal worth requiring an exact match on, even for a brand that
+        # genuinely is sold in the UK under the same name.
+        assert _words("Knorr chicken cubes") == {"chicken", "cube"}
+        assert _words("Philadelphia cream cheese") == {"cream", "cheese"}
+        assert _words("Del Monte pineapple chunks") == {"pineapple", "chunk"}
+        assert _words("KC Masterpiece® BBQ sauce") == {"bbq", "sauce"}
+        assert _words("Morton coarse kosher salt") == {"coarse", "kosher", "salt"}
+        assert _words("Jiffy corn muffin mix") == {"corn", "muffin", "mix"}
+        assert _words("V&V Supremo shredded chihuahua cheese") == {"shredded", "chihuahua", "cheese"}
+        assert _words("Bush's traditional refried beans") == {"traditional", "refried", "bean"}
+        assert _words("Carnation evaporated milk") == {"evaporated", "milk"}
+        assert _words("Best Foods mayonnaise") == {"mayonnaise"}
+        assert _words("Hellmann's mayonnaise") == {"mayonnaise"}
+        assert _words("CDO holiday ham") == {"holiday", "ham"}
+        assert _words("Pine Brand mung bean starch") == {"mung", "bean", "starch"}
+        assert _words("Athenos traditional chunk feta") == {"traditional", "chunk", "feta"}
+        assert _words("Red Boat fish sauce") == {"fish", "sauce"}
+
+    def test_bare_brand_name_ingredient_falls_back_rather_than_becoming_unmatchable(self):
+        # Regression test: an ingredient that IS just a bare brand name with nothing
+        # else ("jiffy", no "corn muffin mix" alongside it) would otherwise strip to
+        # an empty word set, making it permanently unmatchable even against a real,
+        # correctly-branded product - stripping only makes sense when there's still
+        # something left to match on afterwards.
+        assert _words("jiffy") == {"jiffy"}
+        assert _words("Jiffy") == {"jiffy"}
+        # But "jiffy corn muffin mix" still strips normally, since other words survive.
+        assert _words("jiffy corn muffin mix") == {"corn", "muffin", "mix"}
+
 
 class TestIsNonFoodCategory:
     def test_household_is_non_food(self):
@@ -181,6 +259,75 @@ class TestIsNonFoodCategory:
 
     def test_food_category_is_not_flagged(self):
         assert _is_non_food_category("fruit-veg") is False
+
+    def test_gift_beauty_newsagent_categories_are_non_food(self):
+        # Regression test: found live during a real Waitrose crawl - curated food hub
+        # pages cross-link to these entirely unrelated, non-food top-level sections
+        # ("shop_by_occasion/gifts/lego", "organic_shop/beauty/hair_and_skincare",
+        # "home/newsagent_and_tobacconist/newspapers") that the original keyword list
+        # didn't catch (fixed at the spider level too - see waitrose.py/sainsburys.py's
+        # is_seeded_category - this is the belt-and-suspenders backstop for whatever
+        # already made it into a CSV before that fix existed).
+        assert _is_non_food_category("shop_by_occasion/gifts/lego") is True
+        assert _is_non_food_category("organic_shop/beauty/hair_and_skincare") is True
+        assert _is_non_food_category("home/newsagent_and_tobacconist/newspapers") is True
+
+    def test_bare_pet_category_is_non_food(self):
+        # Waitrose's actual excluded top-level category is literally "pet" (singular,
+        # no suffix) - see waitrose.py's SEED_CATEGORIES comment.
+        assert _is_non_food_category("pet") is True
+        assert _is_non_food_category("pet/dog-treats") is True
+
+
+class TestIsNonFoodProductName:
+    def test_cosmetics_products_flagged_regardless_of_category(self):
+        # Regression test: found live via the LLM audit - an ASDA "Essie Original
+        # Nail Polish" carried the category "pepper" (a scraping/category-assignment
+        # bug on ASDA's own side) and was confidently matched to ingredient
+        # "apple, green" purely on shared words - no category-keyword check could
+        # ever catch this, since the category itself claimed to be food.
+        assert _is_non_food_product_name("Essie Original Nail Polish 99 Mint Candy Apple Green") is True
+        assert _is_non_food_product_name("Nivea Shower Gel") is True
+        assert _is_non_food_product_name("Colgate Toothpaste") is True
+
+    def test_growing_plant_products_flagged(self):
+        # Same shape, different bug: a live potted herb plant (category "herbs") was
+        # matched to "a few sprigs of thyme or rosemary" as if it were the culinary
+        # herb itself.
+        assert _is_non_food_product_name("ASDA Delightfully Fragrant Growing Rosemary") is True
+        assert _is_non_food_product_name("Growing Basil") is True
+
+    def test_tobacco_products_flagged_regardless_of_category(self):
+        # Regression test: found live via the LLM audit - "Silk Cut Purple" (a
+        # cigarette brand) was categorised under "beer-wine-spirits", a real
+        # supermarket category that's otherwise legitimately food/drink, and got
+        # confidently matched to "purple or green cabbage" purely on shared colour
+        # words. No category-keyword check could catch a tobacco product bucketed
+        # alongside alcohol like this.
+        assert _is_non_food_product_name("Silk Cut Purple") is True
+        assert _is_non_food_product_name("Marlboro Gold 20 Cigarettes") is True
+
+    def test_real_food_product_name_not_flagged(self):
+        assert _is_non_food_product_name("Morrisons British Carrots 500g") is False
+
+    def test_non_string_input_not_flagged(self):
+        assert _is_non_food_product_name(None) is False
+
+    def test_petit_pois_is_not_flagged_as_non_food(self):
+        # Regression test: a plain substring check for "pet" would also match "petit"
+        # ("petit-pois"/"petit fours" are real category-name-shaped words) - word-
+        # boundary matching is what lets bare "pet" be a safe keyword at all.
+        assert _is_non_food_category("petit-pois") is False
+        assert _is_non_food_category("petit fours") is False
+
+    def test_plural_form_of_a_singular_keyword_is_still_caught(self):
+        # Regression test: found live - "gifts"/"diffusers" (real Waitrose category
+        # slugs, plural) weren't caught by the singular keywords "gift"/"diffuser",
+        # the same gap "pet" had against "pets" before that was hand-fixed - allowing
+        # an optional trailing "s" on every keyword closes this for all of them at
+        # once instead of one at a time.
+        assert _is_non_food_category("shop_by_occasion/gifts/candles_and_diffusers") is True
+        assert _is_non_food_category("shop_by_occasion/gifts/chocolate_gifts") is True
 
     def test_none_category_is_not_flagged(self):
         assert _is_non_food_category(None) is False
@@ -274,6 +421,20 @@ class TestPurgeNonFoodProducts:
         assert removed == 1
         assert session.query(Product).filter_by(id=product.id).one_or_none() is None
 
+    def test_removes_duck_egg_towel_by_category(self, session, supermarket, make_product):
+        # Regression test: found live via the LLM audit - "duck egg" is a common
+        # paint/textile colour name, and an ASDA bath towel/sheet in that colour
+        # (correctly categorised "towels", which wasn't in the keyword list yet)
+        # matched the "eggs" ingredient purely on that shared word.
+        product = make_product(supermarket, name="Ultra Soft Bath Sheet 160x90 Duck Egg")
+        product.category = "towels"
+        session.commit()
+
+        removed = purge_non_food_products(session)
+
+        assert removed == 1
+        assert session.query(Product).filter_by(id=product.id).one_or_none() is None
+
     def test_keeps_food_product(self, session, supermarket, make_product):
         product = make_product(supermarket, name="Fresh Limes")
         product.category = "fresh-food"
@@ -297,6 +458,21 @@ class TestPurgeNonFoodProducts:
 
         assert ingredient.product_matches == []
 
+    def test_removes_non_food_product_by_name_even_with_a_food_category(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: category alone isn't a reliable signal when the
+        # supermarket's own category assignment is wrong - the product's name is
+        # checked too, specifically for this case.
+        product = make_product(supermarket, name="Essie Original Nail Polish 99 Mint Candy Apple Green")
+        product.category = "pepper"
+        session.commit()
+
+        removed = purge_non_food_products(session)
+
+        assert removed == 1
+        assert session.query(Product).filter_by(id=product.id).one_or_none() is None
+
 
 class TestBuildIngredientProductMatches:
     def test_matches_ingredient_to_product_sharing_a_word(self, session, supermarket, make_product):
@@ -319,6 +495,57 @@ class TestBuildIngredientProductMatches:
         build_ingredient_product_matches(session)
 
         assert ingredient.product_matches == []
+
+    def test_accented_ingredient_matches_a_plain_ascii_product(self, session, supermarket, make_product):
+        # Regression test: _WORD_RE only matches [a-z]{3,} - "purée" used to lose
+        # everything past the accented character, tokenizing to just ["pur"], nowhere
+        # near "tomato puree" - stripping accents before tokenizing fixes this both
+        # ways, whichever side happens to spell it with the accent.
+        ingredient = Ingredient(name="tomato purée")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Tomato Puree 200g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_plain_ascii_ingredient_matches_an_accented_product(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="creme fraiche")
+        session.add(ingredient)
+        make_product(supermarket, name="Sainsbury's British Crème Fraîche 300ml")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_powdered_synonym_matches_a_ground_labelled_product(self, session, supermarket, make_product):
+        # Regression test: "powdered fenugreek" had zero matches even though "Schwartz
+        # Ground Fenugreek Jar" is exactly that - "powdered"/"ground" are the same prep
+        # state described with different words, UK shelves overwhelmingly say "ground".
+        ingredient = Ingredient(name="powdered fenugreek")
+        session.add(ingredient)
+        make_product(supermarket, name="Schwartz Ground Fenugreek Jar")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_powdered_synonym_matches_a_trailing_powder_labelled_product(
+        self, session, supermarket, make_product,
+    ):
+        # The noun form ("Paprika Powder") is just as common as the adjective form -
+        # both should normalise to the same word regardless of position/part of speech.
+        ingredient = Ingredient(name="powdered paprika")
+        session.add(ingredient)
+        make_product(supermarket, name="Rajah Paprika Powder")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
 
     def test_stopword_only_overlap_does_not_match(self, session, supermarket, make_product):
         # Regression guard for the "lime pickle from a jar" -> "Apple Juice from
@@ -437,6 +664,300 @@ class TestBuildIngredientProductMatches:
 
         assert ingredient.product_matches == []
 
+    def test_baby_food_product_does_not_match_baby_variety_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: "baby" means small/young in a recipe's "baby spinach", but
+        # a product literally labelled "Baby Food" is the specific commercial infant-
+        # feeding category, not a word-overlap coincidence worth matching on.
+        ingredient = Ingredient(name="baby spinach")
+        session.add(ingredient)
+        make_product(supermarket, name="HiPP Organic Cheesy Potato & Spinach Bake Baby Food Jar 6+ Months")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_jar_trailing_word_still_matches(self, session, supermarket, make_product):
+        # Regression test: "jar" ended up in known_food_head_words purely because some
+        # ingredients are parsed as "roasted red peppers from a jar" (last word "jar"
+        # after "from"/"a" are stripped) - not because "jar" is itself a food. That
+        # wrongly rejected "Schwartz Fennel Seed Jar" for ingredient "fennel seeds".
+        ingredient = Ingredient(name="fennel seeds")
+        session.add(Ingredient(name="roasted red peppers from a jar"))
+        session.add(ingredient)
+        make_product(supermarket, name="Schwartz Fennel Seed Jar")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_fillet_trailing_word_still_matches(self, session, supermarket, make_product):
+        # Regression test: "fillet" is explicitly the kind of pack/form descriptor this
+        # check is meant to tolerate (see the module docstring's own example), but it
+        # ended up in known_food_head_words anyway since plenty of ingredients are
+        # themselves canonically named "chicken fillets"/"salmon fillets" - wrongly
+        # rejecting "Boneless Chicken Thigh Fillets" for ingredient "chicken thighs".
+        ingredient = Ingredient(name="chicken thighs")
+        session.add(Ingredient(name="salmon fillets"))
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons British Boneless Chicken Thigh Fillets 600g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_skinless_absence_does_not_block_a_default_skinless_cut_product(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: chicken fillets are sold skinless by default without ever
+        # saying so on the label - requiring the literal word "skinless" wrongly
+        # dragged a perfectly good match below min_score. Scoped to ingredients that
+        # also name a specific cut ("breasts") - see test below for why a bare
+        # "skinless chicken" with no cut deliberately does NOT get this relief.
+        ingredient = Ingredient(name="skinless chicken breasts")
+        session.add(ingredient)
+        make_product(supermarket, name="ASHFIELDS Chicken Breast Fillets")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_bare_skinless_chicken_does_not_get_the_scoring_relief(self, session, supermarket, make_product):
+        # Regression test found while generalising the fix above: unconditionally
+        # dropping "skinless" from scoring leaves a bare "skinless chicken" ingredient
+        # (no cut specified) scoring 100% against ANY product merely mentioning
+        # chicken - verified live this pulls in chicken nuggets/dippers/katsu/ready
+        # meals and even a vegan "chicken" substitute. Without a cut word to keep
+        # scoring specific, "skinless" must still appear literally in the product name.
+        ingredient = Ingredient(name="skinless chicken")
+        session.add(ingredient)
+        make_product(supermarket, name="Tesco Breaded Chicken Poppers 300g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_soya_yogurt_matches_regular_yogurt(self, session, supermarket, make_product):
+        # Regression test, per explicit user instruction: a dairy-free qualifier the
+        # user doesn't care about for shopping shouldn't block a match to the regular
+        # dairy equivalent when nothing soya-specific is stocked - found live, this
+        # ingredient only ever matched soya *drink* cartons (no soya yogurt existed in
+        # the catalog at all).
+        ingredient = Ingredient(name="unsweetened soya yogurt")
+        session.add(ingredient)
+        make_product(supermarket, name="Sainsbury's Greek Style Natural Yogurt 500g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_kosher_salt_matches_regular_salt(self, session, supermarket, make_product):
+        # Regression test: found live in a stratified non-match sample - every real
+        # "kosher" hit in the catalog is a kosher-certified meat/cheese product, not a
+        # coarse "kosher salt" product (not stocked at all), so the word was only ever
+        # costing a match against plain salt, a fine shopping substitute.
+        ingredient = Ingredient(name="kosher salt")
+        session.add(ingredient)
+        make_product(supermarket, name="Saxa Table Salt")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_chili_synonym_matches_chilli_products(self, session, supermarket, make_product):
+        # Regression test: US-spelling recipes ("chili powder") vs UK shelf spelling -
+        # verified live, "chili" had 40 real hits (mostly unrelated "chili crisp"/
+        # "chili oil" imports) vs 1737 for "chilli".
+        ingredient = Ingredient(name="chili powder")
+        session.add(ingredient)
+        make_product(supermarket, name="Schwartz Chilli Powder")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_phyllo_synonym_matches_filo_products(self, session, supermarket, make_product):
+        # Regression test: zero real stock under "phyllo" (the US spelling), 16 under
+        # "filo" (verified live).
+        ingredient = Ingredient(name="phyllo pastry")
+        session.add(ingredient)
+        make_product(supermarket, name="Jus-Rol Filo Pastry")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_jaggary_typo_matches_jaggery_products(self, session, supermarket, make_product):
+        # Regression test: a scrape-source typo (found live in harighotra's own
+        # ingredient text) - zero hits for "jaggary", 2 for the correct "jaggery".
+        ingredient = Ingredient(name="jaggary")
+        session.add(ingredient)
+        make_product(supermarket, name="Natco Jaggery Goor 500g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_bajra_synonym_matches_millet_products(self, session, supermarket, make_product):
+        # Regression test: "bajra" is the Hindi name for pearl millet - zero real stock
+        # under "bajra" itself, 11 under plain "millet" (verified live).
+        ingredient = Ingredient(name="bajra flour")
+        session.add(ingredient)
+        make_product(supermarket, name="Millet Flour")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_cornstarch_synonym_matches_cornflour_products(self, session, supermarket, make_product):
+        # Regression test: "cornstarch" (US spelling) has zero real stock, "cornflour"
+        # (UK spelling) has 14 - verified live in a stratified non-match sample.
+        ingredient = Ingredient(name="cornstarch")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Cornflour")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_grainy_synonym_matches_wholegrain_mustard_products(self, session, supermarket, make_product):
+        # Regression test: "grainy mustard" has zero real stock under that name, 19
+        # under "wholegrain mustard" - verified live in the same sample.
+        ingredient = Ingredient(name="grainy mustard")
+        session.add(ingredient)
+        make_product(supermarket, name="Colman's Wholegrain Mustard")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_whole_eggs_matches_a_real_egg_carton(self, session, supermarket, make_product):
+        # Regression test: found live via mealplanner.quantity_fidelity's stratified
+        # sample - "whole eggs" only ever matched a liquid-egg product (which happens
+        # to share the word "whole" too), never a real egg carton, since no site
+        # bothers writing "whole" on one ("Morrisons Large Free Range Eggs 6 Pack").
+        # The already-well-matched plain "eggs" ingredient proves real stock exists;
+        # "whole eggs" just couldn't reach it without also requiring "whole" verbatim.
+        ingredient = Ingredient(name="whole eggs")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Large Free Range Eggs 6 Pack")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_whole_chicken_does_not_get_the_egg_scoring_relief(self, session, supermarket, make_product):
+        # Regression test found while scoping the fix above: "whole" is only safe to
+        # drop from scoring for its specific anchor (egg) - unlike a shell egg, chicken
+        # is routinely sold in cuts, so a bare "whole chicken" dropping to just
+        # "chicken" would wrongly match breast fillets/nuggets/ready meals, not the
+        # whole bird a recipe actually wants.
+        ingredient = Ingredient(name="whole chicken")
+        session.add(ingredient)
+        make_product(supermarket, name="ASHFIELDS Chicken Breast Fillets")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_dried_pappardelle_matches_a_pappardelle_product_that_omits_dried(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: found live, no real pappardelle product says "dried" (it's
+        # the unstated default for packet pasta) - "dried pappardelle" only had 0
+        # matches while plain "pappardelle" had 8, for the same reason "whole eggs"
+        # and "unsweetened soya yogurt" needed their own qualifier relief.
+        ingredient = Ingredient(name="dried pappardelle")
+        session.add(ingredient)
+        make_product(supermarket, name="No.1 Italian Egg Pappardelle")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_dried_apricots_does_not_get_the_pasta_scoring_relief(self, session, supermarket, make_product):
+        # Regression test found while scoping the fix above: "dried" is only safe to
+        # drop for pasta/noodle shapes - "dried apricots" dropping to bare "apricots"
+        # would wrongly match fresh apricots, a genuinely different product (different
+        # hydration, flavour, shelf life) from what the recipe actually asked for.
+        ingredient = Ingredient(name="dried apricots")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Fresh Apricots")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_food_colouring_rejects_a_different_colour(self, session, supermarket, make_product):
+        # Regression test: "red food colouring" matched "Tesco Blue Food Colouring" at
+        # 66.7% containment ("food"+"colouring" alone clears min_score) - unlike "red
+        # onion"/"red pepper" where colour is an incidental variant of the same food,
+        # colour IS the entire identity of a colour-defined product like food dye.
+        ingredient = Ingredient(name="red food colouring")
+        session.add(ingredient)
+        make_product(supermarket, name="Tesco Blue Food Colouring 60ml")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_food_colouring_still_matches_the_same_colour(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="red food colouring")
+        session.add(ingredient)
+        make_product(supermarket, name="Tesco Red Food Colouring 60ml")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_skin_on_contradicts_a_skinless_ingredient(self, session, supermarket, make_product):
+        # Unlike a plain absence, a product that explicitly says "skin-on" is a genuine
+        # contradiction, not a harmless omission - shouldn't satisfy "skinless chicken
+        # thighs" just because they share the words "chicken"/"thighs".
+        ingredient = Ingredient(name="skinless chicken thighs")
+        session.add(ingredient)
+        make_product(supermarket, name="Waitrose Chicken Thighs, Skin-on & Bone-in")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_meat_cut_trailing_word_still_matches(self, session, supermarket, make_product):
+        # Regression test: "breast"/"thigh" etc. are legitimate meat-cut pack/form
+        # words (the same category as "fillet") but ended up in known_food_head_words
+        # anyway since plenty of ingredients are canonically named "chicken breast" -
+        # wrongly rejecting a specific-cut product for a broader generic ingredient.
+        ingredient = Ingredient(name="skinless chicken")
+        session.add(Ingredient(name="chicken breast"))
+        session.add(ingredient)
+        make_product(supermarket, name="Taste Inc. Skinless Chicken Breast Fillets 1kg")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
     def test_trailing_unrecognised_word_still_matches(self, session, supermarket, make_product):
         # Not every trailing word after a match is a different food - "fillets"/"block"
         # are pack/form descriptors, not distinct ingredients, and no Ingredient named
@@ -444,6 +965,456 @@ class TestBuildIngredientProductMatches:
         ingredient = Ingredient(name="butter")
         session.add(ingredient)
         make_product(supermarket, name="Anchor Butter Block")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_optional_descriptor_word_does_not_block_an_otherwise_perfect_match(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: real fennel-the-vegetable products are just named "Fennel" -
+        # no store spells out "bulb" - so requiring it in the score denominator dragged
+        # a genuinely perfect match (score 50%, one of two words) below min_score,
+        # leaving the ingredient with zero matches despite the product existing.
+        ingredient = Ingredient(name="fennel bulb")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Fresh Fennel")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_optional_descriptor_word_does_not_blind_the_packing_framing_check(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test found while auditing the fix above: once "bulb" no longer
+        # blocks the score, "Salsicciamo Sausage with Hint Wild Fennel" newly reached
+        # the confidence check - but the packing-framing regex still required the full
+        # "fennel bulb" phrase (with "bulb") to appear, so it silently stopped
+        # recognising "with ... fennel" framing at all. The framing phrase must drop
+        # optional descriptors the same way scoring does.
+        ingredient = Ingredient(name="fennel bulb")
+        session.add(ingredient)
+        make_product(supermarket, name="Salsicciamo Sausage with Hint Wild Fennel")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_optional_descriptor_word_still_rejects_a_real_competing_product(
+        self, session, supermarket, make_product,
+    ):
+        # The optional-descriptor scoring relief shouldn't reopen the door to a
+        # genuinely different product - "fennel bulb" still isn't a jar of fennel
+        # seeds, caught the same way "All Butter Scones" is (via the trailing
+        # different-known-food check, using ingredient_words unchanged for that check).
+        ingredient = Ingredient(name="fennel bulb")
+        session.add(Ingredient(name="fennel seeds"))
+        session.add(ingredient)
+        make_product(supermarket, name="Schwartz Fennel Seed Jar")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_marketing_word_further_along_a_trailing_phrase_does_not_match(self, session, supermarket, make_product):
+        # Regression test: only the word immediately after the match ("sea") used to be
+        # checked against known-different-foods, missing "croutons" two words later -
+        # these croutons aren't a bottle of olive oil, just flavoured with it.
+        ingredient = Ingredient(name="olive oil")
+        session.add(Ingredient(name="croutons"))
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Olive Oil & Sea Salt Croutons 95g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_wellness_shot_branding_word_does_not_match(self, session, supermarket, make_product):
+        # Regression test: "Turmeric Defence"/"Turmeric Recovery" are branded juice
+        # shots, not a jar of the spice - "defence"/"recovery" aren't themselves foods,
+        # so known_food_head_words alone can't catch them the way "scones" does.
+        ingredient = Ingredient(name="turmeric")
+        session.add(ingredient)
+        make_product(supermarket, name="Plenish Cold-Pressed Turmeric Defence")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_non_food_novelty_item_does_not_match(self, session, supermarket, make_product):
+        # Regression test: a scented candle scores a clean word-overlap match against
+        # "tomatoes" - "candle" isn't itself a food ingredient's head word, so
+        # known_food_head_words alone can't catch it.
+        ingredient = Ingredient(name="large tomatoes")
+        session.add(ingredient)
+        make_product(supermarket, name="Daylesford Vine Tomato Large Scented Candle")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_novelty_word_still_rejected_when_also_in_the_ingredients_own_words(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test found via a live post-fix audit sweep: "a glass of red wine"
+        # uses "glass" as a serving-quantity unit, so it's one of the ingredient's own
+        # words - but that still matched "Wine Glasses" (actual drinkware), unlike
+        # _DESSERT_FORM_WORDS/_PREPARED_DISH_WORDS where a word also being the
+        # ingredient's own is a sign it's genuinely wanted, "glass"/"candle"/
+        # "mouthwash" in an ingredient's text never actually means the non-food object.
+        ingredient = Ingredient(name="small glass white wine")
+        session.add(ingredient)
+        make_product(supermarket, name="Villeroy & Boch White Wine Glasses 356ml")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_baby_food_brand_without_the_phrase_baby_food_does_not_match(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: _BABY_FOOD_RE only catches the literal phrase "baby food",
+        # but most real baby-food products never say it on the label - only
+        # identifiable by brand.
+        ingredient = Ingredient(name="sweet potatoes")
+        session.add(ingredient)
+        make_product(supermarket, name="Hipp Organic Sweet Potato 190g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_meat_free_substitute_does_not_match_a_plain_meat_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="sausages")
+        session.add(ingredient)
+        make_product(supermarket, name="PLANT MENU Onion & Rosemary Sausages 6 Pack")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_meat_free_substitute_still_matches_a_vegan_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="vegan sausages")
+        session.add(ingredient)
+        make_product(supermarket, name="PLANT MENU Vegan Sausages 6 Pack")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_alternative_to_branding_does_not_match(self, session, supermarket, make_product):
+        # Regression test: Elmlea is explicitly branded as an "Alternative To Cream",
+        # not cream itself.
+        ingredient = Ingredient(name="double cream")
+        session.add(ingredient)
+        make_product(supermarket, name="Elmlea Double Alternative To Cream")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_dessert_form_word_does_not_match_a_plain_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="lemon")
+        session.add(ingredient)
+        make_product(supermarket, name="Sainsbury's Fruit Fool Lemon 114g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_prepared_dish_word_does_not_match_a_raw_protein_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="haddock")
+        session.add(ingredient)
+        make_product(supermarket, name="Tesco Smoked Haddock Mornay 360g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_prepared_dish_word_sandwiched_between_two_shared_words_does_not_match(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test found via live spot-check after the fix above: "frozen" is
+        # itself shared with the ingredient AND sits after "mornay" in the product name,
+        # so "mornay" ends up sandwiched between two shared words ("haddock" and
+        # "frozen") rather than strictly trailing the last one - a trailing-only scan
+        # never looks at it at all.
+        ingredient = Ingredient(name="frozen smoked haddock")
+        session.add(ingredient)
+        make_product(supermarket, name="M&S Haddock Mornay Frozen")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_spring_onion_does_not_match_a_plain_onion_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="onions")
+        session.add(ingredient)
+        make_product(supermarket, name="Tesco Bunched Spring Onions 100g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_scotch_egg_does_not_match_a_plain_eggs_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test found live: "eggs" matched "Morrisons 18 Mini Scotch Eggs"
+        # at full confidence, since "eggs" is literally the LAST (trailing) word of
+        # the product name - the usual trailing-known-food-head-word check only
+        # rejects a DIFFERENT trailing food, but here the trailing word IS the
+        # ingredient's own word, so it passed straight through even though a Scotch
+        # egg is a distinct savoury snack, not a real egg.
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons 18 Mini Scotch Eggs")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_chocolate_egg_does_not_match_a_plain_eggs_ingredient(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        make_product(supermarket, name="Kinder Surprise Milk Chocolate Single Egg")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_kinder_surprise_egg_without_the_word_chocolate_does_not_match(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: found live via the LLM audit AFTER the "chocolate"-based
+        # fix above - "Kinder Surprise Egg 3 X 20G" has no "chocolate" in its name at
+        # all, so it slipped through until "kinder"/"surprise" were added too.
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        make_product(supermarket, name="Kinder Surprise Egg 3 X 20G")
+        make_product(supermarket, name="Character Surprise Egg 10G")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_savoury_egg_does_not_match_a_plain_eggs_ingredient(self, session, supermarket, make_product):
+        # Regression test: "Mini Savoury Eggs" is another name for a Scotch-egg-style
+        # snack that doesn't contain the word "scotch" at all.
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        make_product(supermarket, name="Tesco Mini Savoury Eggs 65g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_real_eggs_still_match(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Large Free Range Eggs 6 Pack")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_a_pre_existing_stale_bad_match_is_pruned_on_rebuild(self, session, supermarket, make_product):
+        # Regression test: products/matches upsert by external_id and are never
+        # wiped between reloads, so a match recorded under an OLDER version of
+        # _is_confident_product_match (before the Scotch Egg fix existed) would
+        # otherwise survive forever - build_ingredient_product_matches only ever
+        # ADDED new matches, never re-checked already-recorded ones. Simulates that
+        # stale state directly (bypassing scoring) rather than needing to actually
+        # roll back the code to reproduce the original bug.
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        stale_product = make_product(supermarket, name="Morrisons 18 Mini Scotch Eggs")
+        session.add(IngredientProductMatch(ingredient=ingredient, product=stale_product, confidence=100.0))
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert stale_product.id not in {m.product_id for m in ingredient.product_matches}
+
+    def test_a_still_valid_pre_existing_match_survives_rebuild(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="eggs")
+        session.add(ingredient)
+        product = make_product(supermarket, name="Morrisons Large Free Range Eggs 6 Pack")
+        session.add(IngredientProductMatch(ingredient=ingredient, product=product, confidence=100.0))
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert product.id in {m.product_id for m in ingredient.product_matches}
+
+    def test_sweet_potato_does_not_match_a_plain_potato_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="potatoes")
+        session.add(ingredient)
+        make_product(supermarket, name="Ocado Sweet Potatoes")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_dried_herb_does_not_match_a_fresh_sprig_ingredient(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="thyme sprig")
+        session.add(ingredient)
+        make_product(supermarket, name="Ocado Dried Thyme")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_stock_cube_matches_only_the_same_type_of_stock(
+        self, session, supermarket, make_product,
+    ):
+        # Locks in existing (already correct) behaviour: a stock cube is a fine
+        # real-world substitute for liquid stock (the word-overlap blocking step
+        # already requires the type word itself to be shared), but must not cross
+        # protein types.
+        ingredient = Ingredient(name="chicken stock")
+        session.add(ingredient)
+        make_product(supermarket, name="Bovril Stock Cubes Beef 12s")
+        make_product(supermarket, name="Kallo Organic Chicken Stock Cubes")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert [m.product.name for m in ingredient.product_matches] == ["Kallo Organic Chicken Stock Cubes"]
+
+    def test_different_protein_type_does_not_match(self, session, supermarket, make_product):
+        # Regression test: shared pack/form words ("fillet", "piece") inflated the
+        # word-overlap score enough to pass min_score even though "beef" and "chicken"
+        # never overlap at all.
+        ingredient = Ingredient(name="beef fillet")
+        session.add(ingredient)
+        make_product(supermarket, name="Crisp Up Love Me Tenders Chicken Breast Fillet Pieces 330g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_same_protein_type_still_matches(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="chicken thighs")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons British Boneless Chicken Thigh Fillets 600g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_pet_food_does_not_match_a_human_ingredient(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="chicken gravy")
+        session.add(ingredient)
+        make_product(supermarket, name="Gourmet Gold Chunks in Gravy Salmon and Chicken Wet Cat Food 85g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_category_mismatch_rejects_an_outlier_match(self, session, supermarket, make_product):
+        # Regression test: "Longley Farm Greek Style Yogurt Honey" scores a clean word-
+        # overlap match against "honey" (no negation/packing framing, no different-food
+        # trailing/leading word either) - but it's really a yogurt, not honey. Word
+        # shape alone can't tell these apart (confirmed separately: a blanket leading-
+        # word check would reject ~149k good matches like "Ground Cumin"/"Semi Skimmed
+        # Milk"), so this needs the category signal: honey's other candidates
+        # overwhelmingly live in "food-cupboard"/"world-foods" (pantry), while this one
+        # is "fresh-foods" (chilled dairy) - a clear majority-vs-outlier mismatch.
+        ingredient = Ingredient(name="honey")
+        session.add(ingredient)
+        make_product(supermarket, name="Rowse Pure Runny Honey", category="food-cupboard")
+        make_product(supermarket, name="Rowse Squeezy Honey", category="food-cupboard")
+        make_product(supermarket, name="Morrisons Pure Clear Honey", category="food-cupboard")
+        make_product(supermarket, name="Yeo Valley Pure Honey", category="world-foods")
+        make_product(supermarket, name="Longley Farm Greek Style Yogurt Honey", category="fresh-foods")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        matched_names = {m.product.name for m in ingredient.product_matches}
+        assert "Longley Farm Greek Style Yogurt Honey" not in matched_names
+        assert "Rowse Pure Runny Honey" in matched_names
+
+    def test_category_mismatch_is_ignored_without_a_clear_majority(self, session, supermarket, make_product):
+        # A thinly-matched or genuinely cross-category ingredient shouldn't get forced
+        # into one bucket on flimsy evidence - below the minimum sample size, the
+        # category check should stay inert and fall back to the other content checks.
+        ingredient = Ingredient(name="honey")
+        session.add(ingredient)
+        make_product(supermarket, name="Rowse Pure Runny Honey", category="food-cupboard")
+        make_product(supermarket, name="Longley Farm Greek Style Yogurt Honey", category="fresh-foods")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        matched_names = {m.product.name for m in ingredient.product_matches}
+        assert matched_names == {"Rowse Pure Runny Honey", "Longley Farm Greek Style Yogurt Honey"}
+
+    def test_leading_coordinated_food_does_not_match(self, session, supermarket, make_product):
+        # Regression test: the reverse order of the paprika/garlic case above - "Onion"
+        # comes before the ingredient phrase here, coordinated via "and", so these chips
+        # aren't a bottle of balsamic vinegar.
+        ingredient = Ingredient(name="balsamic vinegar")
+        session.add(Ingredient(name="onion"))
+        session.add(ingredient)
+        make_product(supermarket, name="Eat Real Hummus Chips Caramelised Onion And Balsamic Vinegar")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_leading_word_without_conjunction_still_matches(self, session, supermarket, make_product):
+        # A leading word that's itself a known food shouldn't reject the match when
+        # there's no explicit "and"/"&" coordinating it with the ingredient - "Vegetable
+        # Oil" is still oil, "Coconut Milk" is still milk; only an explicit conjunction
+        # ("X and/& INGREDIENT") signals a genuinely separate coordinated food.
+        ingredient = Ingredient(name="oil")
+        session.add(Ingredient(name="vegetable"))
+        session.add(ingredient)
+        make_product(supermarket, name="SOLESTA Vegetable Oil")
         session.commit()
 
         build_ingredient_product_matches(session)
@@ -718,6 +1689,76 @@ class TestBuildIngredientProductMatches:
         assert matched_external_ids == {"a", "b", "c", "d"}
 
 
+class TestBuildIngredientProductMatchesOrAlternatives:
+    def test_product_matching_only_one_alternative_still_matches(
+        self, session, supermarket, make_product,
+    ):
+        # Regression test: "pecans or walnuts" scored against a product naming only
+        # one alternative used to score well under min_score (containment required
+        # both alternatives' words), so neither ever got recorded as a match at all.
+        ingredient = Ingredient(name="pecans or walnuts")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Walnuts 200g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+        assert ingredient.product_matches[0].product.name == "Morrisons Walnuts 200g"
+
+    def test_both_alternatives_can_match_different_products(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="pecans or walnuts")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Walnuts 200g", external_id="w")
+        make_product(supermarket, name="Morrisons Pecans 150g", external_id="p")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        matched_names = {m.product.name for m in ingredient.product_matches}
+        assert matched_names == {"Morrisons Walnuts 200g", "Morrisons Pecans 150g"}
+
+    def test_a_product_matching_both_alternatives_is_only_recorded_once(
+        self, session, supermarket, make_product,
+    ):
+        ingredient = Ingredient(name="pecans or walnuts")
+        session.add(ingredient)
+        make_product(supermarket, name="Mixed Pecans And Walnuts 300g")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+
+    def test_non_food_content_checks_still_apply_per_alternative(
+        self, session, supermarket, make_product,
+    ):
+        # A wellness-branding word matching one alternative shouldn't slip through
+        # just because it was scored against a shorter, single-word alternative
+        # phrase rather than the whole "X or Y" ingredient.
+        ingredient = Ingredient(name="turmeric or ginger")
+        session.add(ingredient)
+        make_product(supermarket, name="Plenish Cold-Pressed Turmeric Defence")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert ingredient.product_matches == []
+
+    def test_plain_ingredient_without_or_is_unaffected(self, session, supermarket, make_product):
+        ingredient = Ingredient(name="onion")
+        session.add(ingredient)
+        make_product(supermarket, name="Morrisons Onions 1kg")
+        session.commit()
+
+        build_ingredient_product_matches(session)
+
+        assert len(ingredient.product_matches) == 1
+        assert ingredient.product_matches[0].product.name == "Morrisons Onions 1kg"
+
+
 class TestBuildIngredientProductMatchesHonoursCorrections:
     def test_rejected_pair_is_never_re_added(self, session, supermarket, make_product):
         # Regression test: a user-flagged bad match must survive a full rebuild, not
@@ -807,6 +1848,162 @@ class TestLoadRecipesClassifiesNewIngredients:
 
         ingredient = session.query(Ingredient).filter_by(name="olive oil").one()
         assert ingredient.is_store_cupboard is True
+
+
+class TestLoadRecipesSkipsNonIngredientEntries:
+    def test_kitchen_equipment_and_section_headers_are_not_created_as_ingredients(
+        self, session, tmp_path,
+    ):
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([{
+            "title": "Test recipe", "recipe_url": "https://example.com/r",
+            "calories": 500, "serves": 4,
+            "ingredients_json": (
+                '[{"quantity_text": "", "name": "kitchen string", "note": ""}, '
+                '{"quantity_text": "", "name": "you\'ll need", "note": ""}, '
+                '{"quantity_text": "1 tbsp", "name": "olive oil", "note": ""}]'
+            ),
+        }]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path)
+
+        names = {i.name for i in session.query(Ingredient).all()}
+        assert names == {"olive oil"}
+
+    def test_second_round_equipment_entries_are_not_created_as_ingredients(self, session, tmp_path):
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([{
+            "title": "Test recipe", "recipe_url": "https://example.com/r2",
+            "calories": 500, "serves": 4,
+            "ingredients_json": (
+                '[{"quantity_text": "", "name": "roasting pan", "note": ""}, '
+                '{"quantity_text": "", "name": "wooden skewers", "note": ""}, '
+                '{"quantity_text": "1 tbsp", "name": "olive oil", "note": ""}]'
+            ),
+        }]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path)
+
+        names = {i.name for i in session.query(Ingredient).all()}
+        assert names == {"olive oil"}
+
+    def test_third_round_equipment_entries_are_not_created_as_ingredients(self, session, tmp_path):
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([{
+            "title": "Test recipe", "recipe_url": "https://example.com/r3",
+            "calories": 500, "serves": 4,
+            "ingredients_json": (
+                '[{"quantity_text": "", "name": "kitchen gloves", "note": ""}, '
+                '{"quantity_text": "", "name": "butcher\'s twine", "note": ""}, '
+                '{"quantity_text": "1 tbsp", "name": "olive oil", "note": ""}]'
+            ),
+        }]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path)
+
+        names = {i.name for i in session.query(Ingredient).all()}
+        assert names == {"olive oil"}
+
+
+class TestLoadRecipesPrunesStaleRecipes:
+    def test_recipe_missing_from_a_fresh_csv_is_deleted(self, session, tmp_path):
+        # Regression test: a recipe upserts by URL but was never deleted once its URL
+        # stopped appearing in a fresh re-scrape of the same source - found live via
+        # archanaskitchen.py's Hindi-language filter (a previously-loaded Hindi recipe
+        # just lingered in the database, unaffected by the fresh CSV no longer listing it).
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([
+            {"title": "Recipe A", "recipe_url": "https://example.com/a", "calories": 500, "serves": 4},
+            {"title": "Recipe B", "recipe_url": "https://example.com/b", "calories": 500, "serves": 4},
+        ]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path, source="testsource")
+        assert session.query(Recipe).filter_by(source="testsource").count() == 2
+
+        # Re-scrape "removes" recipe B (e.g. a language filter now excludes it).
+        pd.DataFrame([
+            {"title": "Recipe A", "recipe_url": "https://example.com/a", "calories": 500, "serves": 4},
+        ]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path, source="testsource")
+
+        remaining = {r.url for r in session.query(Recipe).filter_by(source="testsource").all()}
+        assert remaining == {"https://example.com/a"}
+
+    def test_pruning_a_recipe_with_meal_history_does_not_raise(self, session, tmp_path):
+        # Regression test: this crashed for real against the live database with
+        # "FOREIGN KEY constraint failed" - a bulk Recipe delete relying on the model's
+        # declared ondelete="CASCADE" for meal_history.recipe_id, but the live DB's
+        # on-disk schema (created before that constraint existed) doesn't actually have
+        # it, so the delete must not depend on DB-level cascade at all.
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([
+            {"title": "Recipe A", "recipe_url": "https://example.com/a", "calories": 500, "serves": 4},
+            {"title": "Recipe B", "recipe_url": "https://example.com/b", "calories": 500, "serves": 4},
+        ]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path, source="testsource")
+        recipe_b = session.query(Recipe).filter_by(url="https://example.com/b").one()
+        recipe_b_id = recipe_b.id
+        session.add(MealHistory(recipe_id=recipe_b_id, meal_type="dinner", family_size=4))
+        session.commit()
+
+        pd.DataFrame([
+            {"title": "Recipe A", "recipe_url": "https://example.com/a", "calories": 500, "serves": 4},
+        ]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path, source="testsource")
+
+        assert session.query(Recipe).filter_by(url="https://example.com/b").count() == 0
+        assert session.query(MealHistory).filter_by(recipe_id=recipe_b_id).count() == 0
+
+    def test_recipe_from_a_different_source_is_never_pruned(self, session, tmp_path):
+        # Reloading source A's CSV must never touch source B's recipes, even if B's
+        # recipe URL simply isn't in A's CSV (which is true of every recipe not from A).
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        other_recipe = Recipe(
+            url="https://example.com/other-source-recipe", source="othersource",
+            title="Other", calories=500, serves=4,
+        )
+        session.add(other_recipe)
+        session.commit()
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([
+            {"title": "Recipe A", "recipe_url": "https://example.com/a", "calories": 500, "serves": 4},
+        ]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path, source="testsource")
+
+        assert session.query(Recipe).filter_by(url="https://example.com/other-source-recipe").count() == 1
+
+    def test_engaged_recipe_dropped_by_the_max_recipes_cap_is_not_pruned(self, session, tmp_path):
+        # A recipe excluded from this run purely by the max_recipes sampling cap is
+        # still genuinely present in the source's full CSV - pruning must be based on
+        # the full, uncapped URL set, not just what happened to be sampled this run.
+        import pandas as pd
+        from mealplanner.etl import load_recipes
+
+        csv_path = tmp_path / "recipes.csv"
+        pd.DataFrame([
+            {"title": "Recipe A", "recipe_url": "https://example.com/a", "calories": 500, "serves": 4},
+            {"title": "Recipe B", "recipe_url": "https://example.com/b", "calories": 500, "serves": 4},
+        ]).to_csv(csv_path, index=False)
+        load_recipes(session, csv_path, source="testsource")
+
+        load_recipes(session, csv_path, source="testsource", max_recipes=1)
+
+        remaining = {r.url for r in session.query(Recipe).filter_by(source="testsource").all()}
+        assert remaining == {"https://example.com/a", "https://example.com/b"}
 
 
 class TestLoadRecipesMaxRecipes:

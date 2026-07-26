@@ -28,6 +28,7 @@ from scrapy.settings.default_settings import USER_AGENT as HONEST_USER_AGENT
 # once loading into the database, from the complete, unbiased population.
 
 _DURATION_RE = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?")
+_HHMMSS_DURATION_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
 _NUMBER_RE = re.compile(r"([\d.]+)")
 
 _DIET_ENUM_TO_FLAG = {
@@ -62,7 +63,12 @@ def extract_recipe_jsonld(response):
         if not isinstance(items, list):
             continue
         for item in items:
-            if isinstance(item, dict) and item.get("@type") == "Recipe":
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("@type")
+            # greatbritishchefs.com publishes a single combined Article+Recipe object
+            # ("@type": ["Article", "Recipe"]) rather than a bare "Recipe" string.
+            if item_type == "Recipe" or (isinstance(item_type, list) and "Recipe" in item_type):
                 return item
     return None
 
@@ -71,10 +77,16 @@ def duration_to_minutes(duration):
     if not duration:
         return None
     match = _DURATION_RE.match(duration)
-    if not match:
-        return None
-    hours, minutes = match.groups()
-    return (int(hours or 0) * 60) + int(minutes or 0)
+    if match:
+        hours, minutes = match.groups()
+        return (int(hours or 0) * 60) + int(minutes or 0)
+    # Some sites (e.g. harighotra.co.uk) publish prepTime/cookTime as a bare "HH:MM:SS"
+    # clock duration instead of the ISO8601 "PTxHxM" schema.org expects.
+    hhmmss = _HHMMSS_DURATION_RE.match(str(duration).strip())
+    if hhmmss:
+        hours, minutes, _seconds = hhmmss.groups()
+        return int(hours) * 60 + int(minutes)
+    return None
 
 
 def nutrition_number(value):
@@ -137,8 +149,14 @@ def extract_instruction_steps(instructions):
         if isinstance(node, str):
             steps.append(node)
         elif isinstance(node, dict):
-            if node.get("@type") == "HowToSection":
-                for sub in node.get("itemListElement", []) or []:
+            # HowToSection nests its real steps under itemListElement, as does a plugin
+            # (seen on harighotra.co.uk) that wraps the whole method in a single outer
+            # HowToStep with no "text" of its own, just an itemListElement of the real
+            # steps - recursing on itemListElement whenever present (regardless of the
+            # wrapper's own @type) handles both shapes with one rule.
+            items = node.get("itemListElement")
+            if items:
+                for sub in items:
                     _walk(sub)
             else:
                 text = node.get("text")

@@ -78,6 +78,27 @@ def test_handles_unmatched_ingredients_section(tmp_path):
     assert open(out_path, "rb").read().startswith(b"%PDF")
 
 
+def test_recipe_card_includes_a_clickable_link_back_to_the_source(tmp_path):
+    recipe = _make_recipe("Chicken and rice")
+    recipe.url = "https://example.com/recipes/chicken-and-rice-xyz"
+    plan = _make_plan([recipe])
+    out_path = export_plan_to_pdf(plan, family_size=4, path=str(tmp_path / "link.pdf"))
+
+    data = open(out_path, "rb").read()
+    # The URL text itself is printed on the card, and a real clickable hyperlink
+    # annotation (/URI) is attached to it - not just the visible text.
+    assert b"chicken-and-rice-xyz" in data
+    assert b"/URI" in data
+
+
+def test_recipe_card_without_url_does_not_crash(tmp_path):
+    recipe = _make_recipe("Toast")
+    recipe.url = None
+    plan = _make_plan([recipe])
+    out_path = export_plan_to_pdf(plan, family_size=2, path=str(tmp_path / "no_url.pdf"))
+    assert open(out_path, "rb").read().startswith(b"%PDF")
+
+
 def test_handles_recipe_with_no_ingredients(tmp_path):
     plan = _make_plan([_make_recipe("Mystery meal", ingredients=[])])
     out_path = export_plan_to_pdf(plan, family_size=4, path=str(tmp_path / "no_ingredients.pdf"))

@@ -70,7 +70,7 @@ def _mass_vector(recipe: Recipe) -> dict[int, float]:
     matters is relative composition, not batch size."""
     grams_by_ingredient: dict[int, float] = {}
     for ri in recipe.ingredients:
-        quantity = parse_ingredient_quantity(ri.quantity, ri.unit)
+        quantity = parse_ingredient_quantity(ri.quantity, ri.unit, ri.ingredient.name)
         if quantity.dimension == "count":
             grams = quantity.amount * COUNT_ITEM_NOMINAL_GRAMS
         else:
