@@ -105,10 +105,17 @@ def _plan(supermarket="tesco", lines=None, unmatched=None):
         meals=[],
         shopping_list=lines or [],
         unmatched_ingredients=unmatched or [],
+        unmatched_ingredient_substitutes={},
+        unmatched_ingredient_ids=[],
         total_cost=0.0,
         total_calories=0.0,
         target_calories=0.0,
         ingredient_coverage=1.0,
+        leftover_mass_g=0.0,
+        leftover_volume_ml=0.0,
+        leftover_count=0,
+        items_with_unknown_waste=[],
+        budget_target=None,
     )
 
 

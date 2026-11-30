@@ -126,28 +126,14 @@ def stub_cli(tmp_path, monkeypatch):
 
 @pytest.fixture
 def sainsburys(stub_cli, tmp_path, monkeypatch):
-    # Wrapper so the provider can invoke [wrapper, -p, sainsburys, ...]
-    # and the wrapper runs the Python stub with the same argv.
-    wrapper = tmp_path / "supermarket"
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f'exec "{sys.executable}" "{stub_cli}" "$@"\n'
-    )
-    wrapper.chmod(0o755)
     monkeypatch.setenv("STUB_OSM_STATE", str(tmp_path / "osm-state.json"))
-    return SainsburysProvider(cli=str(wrapper))
+    return SainsburysProvider(cli=f'"{sys.executable}" "{stub_cli}"')
 
 
 @pytest.fixture
 def ocado(stub_cli, tmp_path, monkeypatch):
-    wrapper = tmp_path / "supermarket"
-    wrapper.write_text(
-        "#!/bin/sh\n"
-        f'exec "{sys.executable}" "{stub_cli}" "$@"\n'
-    )
-    wrapper.chmod(0o755)
     monkeypatch.setenv("STUB_OSM_STATE", str(tmp_path / "osm-state.json"))
-    return OcadoProvider(cli=str(wrapper))
+    return OcadoProvider(cli=f'"{sys.executable}" "{stub_cli}"')
 
 
 def _draft(slug="sainsburys", name="Sainsbury's", lines=None):
