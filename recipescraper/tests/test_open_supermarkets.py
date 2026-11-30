@@ -323,7 +323,7 @@ def test_missing_cli_is_provider_not_available(tmp_path):
 def test_cli_error_surfaces_as_order_error(tmp_path):
     bad = tmp_path / "bad_cli.py"
     bad.write_text("import sys; print('boom', file=sys.stderr); sys.exit(1)\n")
-    provider = SainsburysProvider(cli=f"{sys.executable} {bad}")
+    provider = SainsburysProvider(cli=f'"{sys.executable}" "{bad}"')
     with pytest.raises(OrderError, match="boom"):
         provider.get_basket()
 
@@ -333,7 +333,7 @@ def test_session_error_is_provider_not_available(tmp_path):
     expired.write_text(
         "import sys; print('No session found. Please login first.', file=sys.stderr); sys.exit(1)\n"
     )
-    provider = SainsburysProvider(cli=f"{sys.executable} {expired}")
+    provider = SainsburysProvider(cli=f'"{sys.executable}" "{expired}"')
     with pytest.raises(ProviderNotAvailableError, match="login"):
         provider.get_basket()
 

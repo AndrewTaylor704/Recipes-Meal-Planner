@@ -368,7 +368,8 @@ def test_tesco_bridge_error_surfaces_as_order_error(tmp_path, monkeypatch):
 def test_tesco_session_error_is_provider_not_available(tmp_path):
     expired = tmp_path / "expired_bridge.py"
     expired.write_text(
-        "import json, sys; print(json.dumps({'ok': False, 'error': 'Tesco session expired — run npx basketeer login'})); sys.exit(1)\n"
+        "import json, sys; print(json.dumps({'ok': False, 'error': 'Tesco session expired — run npx basketeer login'})); sys.exit(1)\n",
+        encoding="utf-8",
     )
     provider = TescoProvider(node=sys.executable, bridge_path=expired)
     with pytest.raises(ProviderNotAvailableError, match="basketeer login"):

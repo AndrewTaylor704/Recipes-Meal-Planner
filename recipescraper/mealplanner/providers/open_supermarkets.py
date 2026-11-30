@@ -144,8 +144,14 @@ class OpenSupermarketsProvider(GroceryProvider):
         ``expect_json=False`` and get ``{"_text": stdout}`` back instead.
         """
         # shlex.split so a cli given as "python /path/to/script.py" (as in
-        # tests) works the same as a bare "supermarket" on PATH.
-        cmd = [*shlex.split(self._cli), "-p", self.provider_id, *argv]
+        # tests) works the same as a bare "supermarket" on PATH. On Windows
+        # the POSIX split eats backslashes in paths, so split in POSIX-off
+        # mode there and strip the quotes it leaves on each token.
+        if os.name == "nt":
+            cmd = [token.strip('"') for token in shlex.split(self._cli, posix=False)]
+        else:
+            cmd = shlex.split(self._cli)
+        cmd = [*cmd, "-p", self.provider_id, *argv]
         try:
             proc = subprocess.run(
                 cmd, input=input_json, capture_output=True, text=True, timeout=self._timeout_secs
