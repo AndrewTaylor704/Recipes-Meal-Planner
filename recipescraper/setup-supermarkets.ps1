@@ -1,5 +1,7 @@
 # setup-supermarkets.ps1
-# One-shot setup for the Recipes-Meal-Planner grocery ordering providers.
+# One-shot setup for the remaining Recipes-Meal-Planner grocery ordering
+# providers. Tesco is already signed in (30 Nov 2026), so it is not
+# covered here.
 #
 # Run from inside the recipescraper folder:
 #   powershell -ExecutionPolicy Bypass -File .\setup-supermarkets.ps1
@@ -90,16 +92,6 @@ function Invoke-OpenSupermarketsLogin($providerId, $label, $sessionFile) {
 # --- 3. Logins --------------------------------------------------------------
 Write-Step "Signing in (existing sessions are skipped)"
 
-# Tesco via basketeer - real Chrome window, sign in there.
-$tescoSession = Join-Path $HOME ".basketeer\session.json"
-if (Test-Path $tescoSession) {
-    Write-Skip "Tesco already signed in (session file exists)."
-} else {
-    Write-Info "Tesco: a Chrome window will open - sign in to Tesco there."
-    npx basketeer login
-    if (Test-Path $tescoSession) { Write-Ok "Tesco signed in." }
-}
-
 # Sainsbury's and Ocado via the open-supermarkets CLI.
 Invoke-OpenSupermarketsLogin "sainsburys" "Sainsbury's" (Join-Path $HOME ".sainsburys\session.json")
 Invoke-OpenSupermarketsLogin "ocado" "Ocado" (Join-Path $HOME ".ocado\session.json")
@@ -121,7 +113,6 @@ Write-Info "Morrisons / Waitrose: no sign-in step here - you sign in on the site
 # --- 4. Summary -------------------------------------------------------------
 Write-Step "Status"
 $checks = @(
-    @{ Name = "Tesco";       File = (Join-Path $HOME ".basketeer\session.json") },
     @{ Name = "Sainsbury's"; File = (Join-Path $HOME ".sainsburys\session.json") },
     @{ Name = "Ocado";       File = (Join-Path $HOME ".ocado\session.json") },
     @{ Name = "Asda";        File = (Join-Path $HOME ".config\asdabot\account.json") }
