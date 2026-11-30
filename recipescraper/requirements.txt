@@ -10,3 +10,7 @@ RapidFuzz==3.14.5
 fpdf2==2.8.7
 streamlit==1.59.0
 pytest==9.1.1
+# Grocery ordering (feature/grocery-ordering): Asda adapter shells out to
+# nothing — it imports asdabot directly. Install on the laptop only; the
+# tests stub the asdabot API, so this is not needed to run the test suite.
+asdabot==1.0.2
