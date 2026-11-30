@@ -116,11 +116,15 @@ a UK supermarket — basket fill, delivery slot, and a payment URL for a human
 to complete checkout. See `recipescraper/mealplanner/grocery_order.py` and
 `recipescraper/mealplanner/providers/README.md`.
 
-- **Tesco works now** (Phase 1), via [basketeer](https://github.com/tobyandrews1985/basketeer)
-  (unofficial Tesco GraphQL client, MIT). Sainsbury's, Ocado and Asda are
-  designed and planned next; Morrisons and Waitrose need bespoke browser
-  adapters. Aldi/Lidl have no online ordering — they get a priced in-store
-  list instead.
+- **All six online supermarkets work now** — Tesco (Phase 1, via
+  [basketeer](https://github.com/tobyandrews1985/basketeer), unofficial Tesco
+  GraphQL client, MIT), Sainsbury's and Ocado (Phase 1b, via the
+  open-supermarkets CLI), Asda (Phase 2, via asdabot 1.0.2), Morrisons and
+  Waitrose (Phase 2, bespoke Selenium browser adapters — first-pass
+  selectors, supervised dry-run first). Aldi/Lidl have no online ordering —
+  they get a priced in-store list instead. Ocado is partial by design:
+  basket fill and slot reading work, but slot booking and checkout are
+  blocked by AWS WAF bot detection, so those steps hand off to the browser.
 - **It never pays.** `checkout()` returns the supermarket's payment URL; a
   human finishes 3-D Secure in a browser. There is no code path that enters
   card details or completes a payment.
@@ -128,9 +132,13 @@ to complete checkout. See `recipescraper/mealplanner/grocery_order.py` and
   (`--confirm`); dry-run is the default; store-cupboard staples are excluded
   by default; substitutions default to "ask"; the draft is re-priced live and
   checked against a budget limit and the supermarket's minimum spend.
-- **Laptop setup (once):** Node.js 18+, `npm install -g basketeer`, then
-  `npx basketeer login` in a real Chrome window to mint the Tesco session
-  (`~/.basketeer/session.json`, ~30 days). No credentials ever go in the repo.
+- **Laptop setup (once):** Node.js 18+ and `npm install -g basketeer` +
+  `npx basketeer login` for Tesco; `npm install -g open-supermarkets` +
+  `supermarket -p sainsburys login` / `supermarket -p ocado login` for
+  Sainsbury's/Ocado; `pip install asdabot==1.0.2` + `asdabot auth login` for
+  Asda; Chrome + `selenium` for Morrisons/Waitrose (sign in once in the
+  visible browser window). Sessions live on the laptop only. No credentials
+  ever go in the repo.
 - **Runner:** `recipescraper/run_grocery_order.py --draft order-draft.json`
   (preview with `--dry-run`, fill with `--fill --confirm`, `--slots`,
   `--book-slot <id>`, `--checkout`, or `--export-csv` / `--export-text` for

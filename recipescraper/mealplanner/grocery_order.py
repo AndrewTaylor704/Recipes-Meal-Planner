@@ -88,11 +88,11 @@ MINIMUM_SPEND_GBP: dict[str, float] = {
 # exists at all, so the export list is the whole feature.
 SUPERMARKET_ORDERING: dict[str, dict[str, str]] = {
     "tesco": {"name": "Tesco", "status": "adapter", "route": "basketeer (unofficial GraphQL)"},
-    "sainsburys": {"name": "Sainsbury's", "status": "planned", "route": "open-supermarkets (planned)"},
-    "ocado": {"name": "Ocado", "status": "planned", "route": "open-supermarkets, basket-fill only (planned)"},
-    "asda": {"name": "Asda", "status": "planned", "route": "asdabot (planned)"},
-    "morrisons": {"name": "Morrisons", "status": "planned", "route": "bespoke browser adapter (planned)"},
-    "waitrose": {"name": "Waitrose", "status": "planned", "route": "bespoke browser adapter (planned)"},
+    "sainsburys": {"name": "Sainsbury's", "status": "adapter", "route": "open-supermarkets CLI"},
+    "ocado": {"name": "Ocado", "status": "adapter", "route": "open-supermarkets CLI, basket-fill + slot read only — slot booking/checkout hand off to the browser (AWS WAF)"},
+    "asda": {"name": "Asda", "status": "adapter", "route": "asdabot 1.0.2 (Algolia + SFCC API)"},
+    "morrisons": {"name": "Morrisons", "status": "adapter", "route": "bespoke Selenium browser adapter (first-pass selectors — supervised dry-run first)"},
+    "waitrose": {"name": "Waitrose", "status": "adapter", "route": "bespoke Selenium browser adapter (first-pass selectors — supervised dry-run first)"},
     "aldi": {"name": "Aldi", "status": "export-only", "route": "no online ordering — in-store list only"},
     "lidl": {"name": "Lidl", "status": "export-only", "route": "no online ordering — in-store list only"},
 }
@@ -511,15 +511,34 @@ class GroceryProvider:
 def get_provider(slug: str, **kwargs) -> GroceryProvider:
     """Return the provider for a supermarket slug, or raise if none exists yet.
 
-    Phase 1 only ships Tesco. The other in-scope supermarkets raise
-    OrderError with the planned route, so the caller can fall back to the
-    basket export instead of failing mysteriously.
+    All six in-scope supermarkets now have adapters. Aldi/Lidl have no
+    online ordering, so they raise with the export-list fallback instead.
     """
     slug = slug.lower()
     if slug == "tesco":
         from mealplanner.providers.tesco import TescoProvider
 
         return TescoProvider(**kwargs)
+    if slug == "sainsburys":
+        from mealplanner.providers.open_supermarkets import SainsburysProvider
+
+        return SainsburysProvider(**kwargs)
+    if slug == "ocado":
+        from mealplanner.providers.open_supermarkets import OcadoProvider
+
+        return OcadoProvider(**kwargs)
+    if slug == "asda":
+        from mealplanner.providers.asda import AsdaProvider
+
+        return AsdaProvider(**kwargs)
+    if slug == "morrisons":
+        from mealplanner.providers.morrisons import MorrisonsProvider
+
+        return MorrisonsProvider(**kwargs)
+    if slug == "waitrose":
+        from mealplanner.providers.waitrose import WaitroseProvider
+
+        return WaitroseProvider(**kwargs)
     info = SUPERMARKET_ORDERING.get(slug)
     if info is None:
         raise OrderError(f"Unknown supermarket: {slug!r}")

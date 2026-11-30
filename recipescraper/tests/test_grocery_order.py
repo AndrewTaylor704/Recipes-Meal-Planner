@@ -257,9 +257,17 @@ def test_get_provider_tesco():
     assert isinstance(get_provider("tesco"), TescoProvider)
 
 
-def test_get_provider_planned_supermarket_raises_with_route():
-    with pytest.raises(OrderError, match="not built yet"):
-        get_provider("sainsburys")
+def test_get_provider_all_six_supermarkets():
+    from mealplanner.providers.asda import AsdaProvider
+    from mealplanner.providers.morrisons import MorrisonsProvider
+    from mealplanner.providers.open_supermarkets import OcadoProvider, SainsburysProvider
+    from mealplanner.providers.waitrose import WaitroseProvider
+
+    assert isinstance(get_provider("sainsburys"), SainsburysProvider)
+    assert isinstance(get_provider("ocado"), OcadoProvider)
+    assert isinstance(get_provider("asda"), AsdaProvider)
+    assert isinstance(get_provider("morrisons"), MorrisonsProvider)
+    assert isinstance(get_provider("waitrose"), WaitroseProvider)
 
 
 def test_get_provider_export_only_supermarket():
