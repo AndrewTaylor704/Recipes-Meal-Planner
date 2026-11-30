@@ -109,6 +109,34 @@ Opens in your browser (usually `http://localhost:8501`). The sidebar has a
 "Data & scraping" panel that can trigger a reload or a full background
 rescrape without leaving the UI.
 
+## Grocery ordering (auto-buy)
+
+Takes a finished weekly plan and turns its shopping list into a real shop at
+a UK supermarket — basket fill, delivery slot, and a payment URL for a human
+to complete checkout. See `recipescraper/mealplanner/grocery_order.py` and
+`recipescraper/mealplanner/providers/README.md`.
+
+- **Tesco works now** (Phase 1), via [basketeer](https://github.com/tobyandrews1985/basketeer)
+  (unofficial Tesco GraphQL client, MIT). Sainsbury's, Ocado and Asda are
+  designed and planned next; Morrisons and Waitrose need bespoke browser
+  adapters. Aldi/Lidl have no online ordering — they get a priced in-store
+  list instead.
+- **It never pays.** `checkout()` returns the supermarket's payment URL; a
+  human finishes 3-D Secure in a browser. There is no code path that enters
+  card details or completes a payment.
+- **Safety rails:** live basket fills need an explicit per-order confirmation
+  (`--confirm`); dry-run is the default; store-cupboard staples are excluded
+  by default; substitutions default to "ask"; the draft is re-priced live and
+  checked against a budget limit and the supermarket's minimum spend.
+- **Laptop setup (once):** Node.js 18+, `npm install -g basketeer`, then
+  `npx basketeer login` in a real Chrome window to mint the Tesco session
+  (`~/.basketeer/session.json`, ~30 days). No credentials ever go in the repo.
+- **Runner:** `recipescraper/run_grocery_order.py --draft order-draft.json`
+  (preview with `--dry-run`, fill with `--fill --confirm`, `--slots`,
+  `--book-slot <id>`, `--checkout`, or `--export-csv` / `--export-text` for
+  the no-login fallback). The runner prints JSON so the result can be
+  reported back in chat.
+
 ## Running tests
 
 ```powershell
